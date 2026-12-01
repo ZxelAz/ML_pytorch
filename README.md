@@ -110,3 +110,5 @@ If the file exists, the logging is enabled automatically. The Comet workspace is
 | `configs/hh4b_sig_bkg_classifier/` | [hh4b-sig-bkg-classifier](https://www.comet.com/hh4b-sig-bkg-classifier#projects) |
 
 For a new config directory, create the workspace on the Comet website first and add it to this table. `--comet-workspace <name>` overrides the workspace.
+
+Comet accepts project names of at most 99 characters: a longer config name is trimmed to its first 99 characters for the project name (the experiment name and the tags keep the full name). If a project with the trimmed name already exists, the new trainings are added to it.

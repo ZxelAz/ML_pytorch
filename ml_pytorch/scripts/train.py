@@ -48,6 +48,9 @@ if args.comet_token:
 
 import torch
 
+# Comet refuses project names of 100 characters or more
+COMET_MAX_PROJECT_NAME = 99
+
 
 def first_batch_inputs(loader, n_max=4096):
     """Input features (without the event weight, the last column) of the
@@ -379,14 +382,23 @@ def main():
     # setup comet logger:
     if args.comet_token:
         logger.info("Setting up Comet logger")
+        comet_workspace = (
+            args.comet_workspace
+            if args.comet_workspace
+            else type_configuration.replace("_", "-")
+        )
+        # Comet refuses project names of 100 characters or more: trim the
+        # config name (an existing project with the trimmed name is reused)
+        comet_project_name = name_configuration[:COMET_MAX_PROJECT_NAME]
+        if comet_project_name != name_configuration:
+            logger.info(
+                f"Config name longer than {COMET_MAX_PROJECT_NAME} characters: "
+                f"Comet project {comet_project_name}"
+            )
         comet_logger = start(
             api_key=args.comet_token,
-            project_name=name_configuration,
-            workspace=(
-                args.comet_workspace
-                if args.comet_workspace
-                else type_configuration.replace("_", "-")
-            ),
+            project_name=comet_project_name,
+            workspace=comet_workspace,
         )
         cfg_dict = OmegaConf.to_container(cfg, resolve=True)
         try:
