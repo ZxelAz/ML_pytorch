@@ -129,6 +129,11 @@
 #                           batch nodes (default: root://t3dcachedb03.psi.ch:1094)
 #   --copy-only             Only copy OUTDIR to --copy-to now, in this shell
 #                           (no Slurm), e.g. to redo a failed copy
+#
+# Environment variables:
+#   ML_SCRATCH_DIR          Node-local directory for the temporary files
+#                           (k-fold cache, merge cache, status files); also
+#                           exported as TMPDIR (default: /scratch/$USER)
 
 # ─── Defaults ─────────────────────────────────────────────────────────────────
 N_TRAININGS=1
@@ -302,6 +307,11 @@ Copy of the output (e.g. to /pnfs, where files cannot be written directly):
   --copy-only             Only copy OUTDIR to --copy-to now, in this shell (no
                           Slurm), e.g. to redo a failed copy
 
+Environment variables:
+  ML_SCRATCH_DIR          Node-local directory for the temporary files (k-fold
+                          cache, merge cache, status files); also exported as
+                          TMPDIR (default: /scratch/\$USER)
+
 Examples:
   # Single training
   $0 -c /full/path/DNN_config.yml -o /full/path/out
@@ -435,11 +445,19 @@ TRAININGS_PER_NODE=$(( (N_TRAININGS + NODES - 1) / NODES ))
 # K-fold cache: the events are loaded once and memory-mapped by all the folds
 USE_KFOLD_CACHE=false
 [[ "$K_FOLDS" -ge 2 && "$KFOLD_CACHE" == true ]] && USE_KFOLD_CACHE=true
+# Temporary files (k-fold cache, merge cache, status files) always go to the
+# node-local /scratch/$USER (multi-TB disk). TMPDIR is exported so that the Python
+# scripts (tempfile.mkdtemp in train.py / kfold_merge.py) use it as well.
+# The directory can be changed with the environment variable ML_SCRATCH_DIR
+# (exported to the Slurm jobs by sbatch).
+LOCAL_TMP_DIR="${ML_SCRATCH_DIR:-/scratch/${USER}}"
+mkdir -p "$LOCAL_TMP_DIR" || { echo "Error: cannot create ${LOCAL_TMP_DIR}"; exit 1; }
+export TMPDIR="$LOCAL_TMP_DIR"
 # The cache holds a copy of all the events: it is written to the node-local
-# temporary directory of each job (one per array task), not to OUT_DIR, and
+# scratch directory of each job (one per array task), not to OUT_DIR, and
 # removed when the job ends. Only the record of the split (k.npy and the
 # metadata) is kept, in OUT_DIR/kfold_split.
-KFOLD_CACHE_DIR="${TMPDIR:-/tmp}/ml_kfold_cache_${SLURM_JOB_ID:-$$}${SLURM_ARRAY_TASK_ID:+_${SLURM_ARRAY_TASK_ID}}"
+KFOLD_CACHE_DIR="${LOCAL_TMP_DIR}/ml_kfold_cache_${SLURM_JOB_ID:-$$}${SLURM_ARRAY_TASK_ID:+_${SLURM_ARRAY_TASK_ID}}"
 KFOLD_SPLIT_DIR="${OUT_DIR}/kfold_split"
 
 # ─── K-fold in several jobs ──────────────────────────────────────────────────
@@ -1072,7 +1090,7 @@ launch_trainings() {
     local budget_msg="up to ${TRAININGS_PER_GPU} training(s) per GPU (data_on_gpu budget = GPU memory / ${TRAININGS_PER_GPU})"
 
     # exit codes of the trainings (see run_one_training_bg)
-    LAUNCH_STATUS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ml_train_status_XXXXXX")
+    LAUNCH_STATUS_DIR=$(mktemp -d "${LOCAL_TMP_DIR}/ml_train_status_XXXXXX")
     local -a failed=()
     local i rc
     if [[ "$max_parallel" -ge "$n_trainings" ]]; then

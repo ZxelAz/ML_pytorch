@@ -81,7 +81,7 @@ ml_kfold_merge -i out/kfold -c config.yml -k 5 [--ratio]
 ml_kfold_merge -i out/kfold --ratio --kfold-onnx median --onnx-only
 ```
 
-The events are loaded once and shared by all the folds (the *k-fold cache*), so many folds can run on the same node without running out of RAM. This is automatic; `--no-kfold-cache` turns it off.
+The events are loaded once and shared by all the folds (the *k-fold cache*), so many folds can run on the same node without running out of RAM. This is automatic; `--no-kfold-cache` turns it off. The cache, like all the temporary files of `run_training.sh`, is written to the node-local `/scratch/$USER` by default (`TMPDIR` is set to it); set the environment variable `ML_SCRATCH_DIR` to use another directory, e.g. `ML_SCRATCH_DIR=/scratch/$USER/my_tmp ./jobs/run_training.sh ...`.
 
 ## Splitting the folds over several jobs
 
