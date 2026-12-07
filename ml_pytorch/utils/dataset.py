@@ -30,12 +30,13 @@ def parse_classes(cfg):
 
     Supported formats:
       * New multiclass layout: ``cfg.classes`` is a mapping
-        ``{class_name: {sample, region, dataset, lbl}}``.
+        ``{class_name: {sample, region, dataset, lbl[, weight_column]}}``.
       * Legacy binary layout: ``cfg.signal_*`` / ``cfg.background_*``.
 
     Returns a list of dicts ordered by ``class_idx`` (0..C-1). Each dict has:
       ``name``, ``samples``, ``datasets``, ``regions``, ``lbl`` (user label),
-      and ``class_idx`` (contiguous internal index used for training targets).
+      ``class_idx`` (contiguous internal index used for training targets) and
+      ``weight_column`` (column with the event weights, default ``weight``).
     """
     classes = []
     if "classes" in cfg and cfg.classes is not None:
@@ -52,6 +53,7 @@ def parse_classes(cfg):
                     "regions": list(c.region),
                     "lbl": int(c.lbl),
                     "class_idx": idx,
+                    "weight_column": c.get("weight_column", None) or "weight",
                 }
             )
     else:
@@ -65,6 +67,7 @@ def parse_classes(cfg):
                 "regions": list(cfg.background_region),
                 "lbl": 0,
                 "class_idx": 0,
+                "weight_column": "weight",
             }
         )
         classes.append(
@@ -75,9 +78,90 @@ def parse_classes(cfg):
                 "regions": list(cfg.signal_region),
                 "lbl": 1,
                 "class_idx": 1,
+                "weight_column": "weight",
             }
         )
     return classes
+
+
+def negative_weights_mode(cfg):
+    """How the negative event weights are used in the training (negative_weights
+    option): ``clamp`` (set to 0), ``abs`` (absolute value) or ``keep`` (used
+    with their sign)."""
+    mode = cfg.get("negative_weights", "clamp")
+    if mode not in ["clamp", "abs", "keep"]:
+        raise ValueError(f"negative_weights must be clamp, abs or keep, got {mode}")
+    return mode
+
+
+def treat_negative_weights(weights, mode):
+    """Apply negative_weights_mode to a numpy array or torch tensor."""
+    if mode == "abs":
+        return abs(weights)
+    if mode == "clamp":
+        return weights.clip(min=0)
+    return weights
+
+
+NEGATIVE_WEIGHTS_DESCRIPTION = {
+    "clamp": "set to 0 (the events with a negative weight are ignored)",
+    "abs": "replaced by their absolute value",
+    "keep": "used with their sign",
+}
+
+
+def log_negative_weights(labels, event_weights, dataset_idx, class_info, mode):
+    """Log how the negative event weights are treated in the training and
+    validation (negative_weights option), with the weights of each class and
+    of each of its datasets before and after the treatment. The event weights
+    are stored with their sign: the treatment is applied to event weight *
+    class weight in every batch of the loss and accuracy."""
+    labels = np.asarray(labels).astype(np.int64).flatten()
+    event_weights = np.asarray(event_weights, dtype=np.float64).flatten()
+    dataset_idx = np.asarray(dataset_idx).astype(np.int64).flatten()
+    logger.info(
+        f"Negative event weights (negative_weights: {mode}): in the training and "
+        f"validation loss and accuracy they are {NEGATIVE_WEIGHTS_DESCRIPTION[mode]}. "
+        "The stored event weights keep their sign (ROC and calibration curves "
+        "and significance use the signed weights)"
+    )
+
+    def stats(w):
+        return (
+            f"sum {w.sum():.6g}, sum |w| {np.abs(w).sum():.6g}, "
+            f"min {w.min():.6g}, max {w.max():.6g}"
+        )
+
+    for c in class_info:
+        mask = labels == c["class_idx"]
+        if not mask.any():
+            continue
+        w = event_weights[mask]
+        w_after = treat_negative_weights(w, mode)
+        neg = w < 0
+        logger.info(
+            f"  class {c['class_idx']} ({c['name']}): {len(w)} events, "
+            f"{int(neg.sum())} with negative weight ({neg.mean():.2%})"
+        )
+        logger.info(f"    before: {stats(w)}")
+        logger.info(f"    after ({mode}): {stats(w_after)}")
+        if neg.any():
+            first = np.nonzero(neg)[0][:5]
+            logger.info(
+                f"    first negative weights before: {np.round(w[first], 6).tolist()}, "
+                f"after: {np.round(w_after[first], 6).tolist()}"
+            )
+        ds = dataset_idx[mask]
+        for d_idx, d_name in enumerate(c.get("datasets", [])):
+            d_mask = ds == d_idx
+            if not d_mask.any():
+                continue
+            wd, wd_after = w[d_mask], w_after[d_mask]
+            logger.info(
+                f"    dataset {d_name}: {int(d_mask.sum())} events, "
+                f"{int((wd < 0).sum())} negative ({(wd < 0).mean():.2%}), "
+                f"sum before {wd.sum():.6g} -> after {wd_after.sum():.6g}"
+            )
 
 
 def oversample_dataset(X_dataset, is_binary):
@@ -168,30 +252,43 @@ def oversample_dataset(X_dataset, is_binary):
     return torch.utils.data.TensorDataset(X_fts_out, X_lbl_out, X_clsw_out, X_k_out)
 
 
-def get_sumw_per_dataset(weights_list, dataset_names):
+def get_sumw_per_dataset(weights_list, dataset_names, negative_weights="keep"):
     """
-    Compute the sum of weights of each dataset. Entries of weights_list
-    belonging to the same dataset (e.g. multiple regions) are summed together.
+    Compute the sum of weights of each dataset, with the negative weights
+    treated as in the loss (negative_weights: clamp, abs or keep, see
+    treat_negative_weights). Entries of weights_list belonging to the same
+    dataset (e.g. multiple regions) are summed together.
     """
     sumw_per_dataset = {}
     for w, name in zip(weights_list, dataset_names):
-        sumw_per_dataset[name] = sumw_per_dataset.get(name, 0.0) + np.sum(w)
+        sumw_per_dataset[name] = sumw_per_dataset.get(name, 0.0) + np.sum(
+            treat_negative_weights(w, negative_weights)
+        )
     return sumw_per_dataset
 
 
-def log_sumw_per_dataset(weights_list, dataset_names, step):
-    """Log the sum of weights of each dataset at a given step."""
-    for name, sumw in get_sumw_per_dataset(weights_list, dataset_names).items():
+def log_sumw_per_dataset(weights_list, dataset_names, step, negative_weights="keep"):
+    """Log the sum of weights of each dataset at a given step (negative weights
+    treated as in the loss)."""
+    sumw_per_dataset = get_sumw_per_dataset(
+        weights_list, dataset_names, negative_weights
+    )
+    for name, sumw in sumw_per_dataset.items():
         logger.info(f"sum of weights of dataset {name} {step}: {sumw}")
 
 
-def normalize_weights_per_dataset(weights_list, dataset_names):
+def normalize_weights_per_dataset(
+    weights_list, dataset_names, negative_weights="keep"
+):
     """
-    Normalize the weights of each dataset so that sum(w) = 1 for each of them.
+    Normalize the weights of each dataset so that their sum, with the negative
+    weights treated as in the loss (negative_weights), is 1 for each of them.
     Entries of weights_list belonging to the same dataset (e.g. multiple regions)
     are normalized together.
     """
-    sumw_per_dataset = get_sumw_per_dataset(weights_list, dataset_names)
+    sumw_per_dataset = get_sumw_per_dataset(
+        weights_list, dataset_names, negative_weights
+    )
 
     normalized_weights_list = []
     for w, name in zip(weights_list, dataset_names):
@@ -300,11 +397,18 @@ def get_variables(
     normalize_per_dataset=False,
     event_column=None,
     k_folds=0,
+    weight_column="weight",
+    negative_weights="keep",
 ):
     """Load the input features and weights for a single class.
 
     ``class_label`` is the integer used as the per-event target (typically the
     internal class index 0..C-1).
+
+    ``weight_column`` is the column with the event weights. Only the files of
+    this class need to have it. The normalization per dataset uses the sum of
+    the weights treated as in the loss (``negative_weights``: clamp, abs or
+    keep); the weights keep their sign.
 
     If ``event_column`` is given, the k-fold index ``event % k_folds`` of each
     event is computed from that column, otherwise it is set to -1.
@@ -397,6 +501,12 @@ def get_variables(
                     f"Column {event_column} (kfold_event_column) needed for "
                     f"kfold_split event not found in the parquet files of {file_name}"
                 )
+            if weight_column not in dataset.schema.names:
+                raise ValueError(
+                    f"Weight column {weight_column} not found in the parquet files "
+                    f"of {file_name}"
+                )
+            logger.info(f"Event weights read from the column {weight_column}")
             # read the parquet files only once and only the needed columns
             # (flat and jagged inputs, weight, fields to count the objects and
             # event number for the k-fold split)
@@ -405,7 +515,7 @@ def get_variables(
                     [x for x in vars if x not in missing_counts]
                     + jagged_variables
                     + list(count_fields.values())
-                    + ["weight"]
+                    + [weight_column]
                     + ([event_column] if event_column is not None else [])
                 )
             )
@@ -447,7 +557,7 @@ def get_variables(
                     logger.info(f"vars_array[k] after {variables_array[k]}")
 
             # add the weights normalized to mean 1
-            variables_array["weights"] = jagged_variables_array["weight"] / (
+            variables_array["weights"] = jagged_variables_array[weight_column] / (
                 file["sum_genweights"][matching_dataset]
                 if matching_dataset in file["sum_genweights"]
                 else 1
@@ -487,9 +597,10 @@ def get_variables(
                 [v[-4] for v in variables_array_list],
                 dataset_names,
                 "before normalization of each dataset to sum 1",
+                negative_weights,
             )
             normalized_weights = normalize_weights_per_dataset(
-                [v[-4] for v in variables_array_list], dataset_names
+                [v[-4] for v in variables_array_list], dataset_names, negative_weights
             )
             for v, w in zip(variables_array_list, normalized_weights):
                 v[-4] = w
@@ -497,6 +608,7 @@ def get_variables(
                 [v[-4] for v in variables_array_list],
                 dataset_names,
                 "after normalization of each dataset to sum 1",
+                negative_weights,
             )
 
         # concatenate along event axis
@@ -590,7 +702,7 @@ def get_variables(
                                         weights.append(
                                             file["columns"][sample][dataset][
                                                 region_file
-                                            ]["weight"].value
+                                            ][weight_column].value
                                             / (
                                                 file["sum_genweights"][dataset]
                                                 if dataset in file["sum_genweights"]
@@ -602,7 +714,7 @@ def get_variables(
                                                 len(
                                                     file["columns"][sample][dataset][
                                                         region_file
-                                                    ]["weight"].value
+                                                    ][weight_column].value
                                                 ),
                                                 kl_val,
                                             )
@@ -610,7 +722,7 @@ def get_variables(
 
                                         if dataset in file["sum_genweights"]:
                                             logger.info(
-                                                f"original weight: {file['columns'][sample][dataset][region_file]['weight'].value[0]}"
+                                                f"original weight: {file['columns'][sample][dataset][region_file][weight_column].value[0]}"
                                             )
                                             logger.info(
                                                 f"sum_genweights: {file['sum_genweights'][dataset]}"
@@ -624,7 +736,7 @@ def get_variables(
                                         weights.append(
                                             file["columns"][sample][dataset][
                                                 region_file
-                                            ]["nominal"]["weight"].value
+                                            ]["nominal"][weight_column].value
                                             / (
                                                 file["sum_genweights"][dataset]
                                                 if dataset in file["sum_genweights"]
@@ -636,7 +748,7 @@ def get_variables(
                                                 len(
                                                     file["columns"][sample][dataset][
                                                         region_file
-                                                    ]["nominal"]["weight"].value
+                                                    ]["nominal"][weight_column].value
                                                 ),
                                                 kl_val,
                                             )
@@ -644,7 +756,7 @@ def get_variables(
 
                                         if dataset in file["sum_genweights"]:
                                             logger.info(
-                                                f"original weight: {file['columns'][sample][dataset][region_file]['nominal']['weight'].value[0]}"
+                                                f"original weight: {file['columns'][sample][dataset][region_file]['nominal'][weight_column].value[0]}"
                                             )
                                             logger.info(
                                                 f"sum_genweights: {file['sum_genweights'][dataset]}"
@@ -689,12 +801,16 @@ def get_variables(
                 weights,
                 dataset_names,
                 "before normalization of each dataset to sum 1",
+                negative_weights,
             )
-            weights = normalize_weights_per_dataset(weights, dataset_names)
+            weights = normalize_weights_per_dataset(
+                weights, dataset_names, negative_weights
+            )
             log_sumw_per_dataset(
                 weights,
                 dataset_names,
                 "after normalization of each dataset to sum 1",
+                negative_weights,
             )
 
         # number of events of each entry, to split the weights per dataset when logging
@@ -1000,9 +1116,13 @@ def load_data(cfg, seed):
             cfg.preprocess_variables_functions,
             cfg.novars,
             cfg.pad_value,
-            cfg.normalize_weights_per_dataset,
+            # the datasets of a class with its own weight column (e.g. the data
+            # eras with the morphing weights) keep their relative weights
+            cfg.normalize_weights_per_dataset and c["weight_column"] == "weight",
             event_column,
             k_folds,
+            c["weight_column"],
+            negative_weights_mode(cfg),
         )
         if X_per_class and X_class[0].shape[0] != X_per_class[0][0].shape[0]:
             raise ValueError(
@@ -1092,10 +1212,17 @@ def load_data(cfg, seed):
     # ``(n_sig + n_bkg) / (2 * sumw_class)`` to arbitrary number of classes.
     n_per_class = [X[0].shape[1] for X in X_per_class]
     n_total = sum(n_per_class)
-    sumw_per_class = [float(X[0][-1].sum()) for X in X_per_class]
+    # the sums of the weights treated as in the loss (negative_weights: clamp,
+    # abs or keep), so that the classes are balanced in the loss
+    negative_weights = negative_weights_mode(cfg)
+    sumw_per_class = [
+        float(treat_negative_weights(X[0][-1], negative_weights).sum())
+        for X in X_per_class
+    ]
     for c, n, sumw in zip(class_defs, n_per_class, sumw_per_class):
         logger.info(
-            f"Class {c['name']} (idx={c['class_idx']}): n_events={n}, sum_weights={sumw}"
+            f"Class {c['name']} (idx={c['class_idx']}): n_events={n}, "
+            f"sum_weights ({negative_weights}) = {sumw}"
         )
 
     balance_weights = [n_total / (num_classes * sw) for sw in sumw_per_class]
@@ -1189,6 +1316,14 @@ def load_data(cfg, seed):
     X_clsw = X_clsw[:tot_events]
     X_k = X_k[:tot_events]
 
+    log_negative_weights(
+        X_lbl.numpy(),
+        X_fts[:, -1].numpy(),
+        X_k[:, 1].numpy(),
+        get_class_info(class_defs),
+        negative_weights_mode(cfg),
+    )
+
     X = torch.utils.data.TensorDataset(X_fts, X_lbl, X_clsw, X_k)
 
     logger.info(f"Total size: {len(X)}")
@@ -1215,7 +1350,12 @@ def load_data(cfg, seed):
         ("Validation", val_dataset),
         ("Test", test_dataset),
     ]:
-        log_class_balance(name, *_balance_columns(dataset), class_names)
+        log_class_balance(
+            name,
+            *_balance_columns(dataset),
+            class_names,
+            negative_weights=negative_weights_mode(cfg),
+        )
 
     # remove 1 because of the weights
     input_size = X_fts.size(1) - 1
@@ -1473,16 +1613,27 @@ def kfold_indices(fold_id, labels, cfg, seed, is_binary):
     return train_idx, val_idx, test_idx
 
 
-def log_class_balance(name, labels, event_weights, class_weights, class_names, event_ids=None):
+def log_class_balance(
+    name,
+    labels,
+    event_weights,
+    class_weights,
+    class_names,
+    event_ids=None,
+    negative_weights="clamp",
+):
     """Log, for each class of a dataset, the number of events (and of distinct
     events, if their ids are given, e.g. with oversampling), the sum of the
     event weights, the class weight and the sum of the weights used in the
-    loss (event weight * class weight, negative weights clamped to 0 as in the
-    training loop), so that the balance of the classes can be checked."""
+    loss (event weight * class weight, with the negative weights treated as in
+    the training loop, see negative_weights_mode), so that the balance of the
+    classes can be checked."""
     labels = np.asarray(labels).astype(np.int64).flatten()
     event_weights = np.asarray(event_weights, dtype=np.float64).flatten()
     class_weights = np.asarray(class_weights, dtype=np.float64).flatten()
-    loss_weights = np.clip(event_weights * class_weights, 0, None)
+    loss_weights = treat_negative_weights(
+        event_weights * class_weights, negative_weights
+    )
     tot_events = len(labels)
     tot_loss_weights = loss_weights.sum()
     logger.info(f"{name} dataset: {tot_events} events, class balance:")
@@ -1513,7 +1664,7 @@ def log_class_balance(name, labels, event_weights, class_weights, class_names, e
             f"  {name} class {c} ({class_name}): events {n} "
             f"({n / max(tot_events, 1):.2%}){unique}, "
             f"sum event weights {w.sum():.6g} (mean {w.mean() if n else 0:.4g}, "
-            f"negative {int((w < 0).sum())}), "
+            f"negative {int((w < 0).sum())}, {negative_weights} in the loss), "
             f"class weight {', '.join(f'{x:.6g}' for x in cw)}, "
             f"sum loss weights {lw.sum():.6g} "
             f"({lw.sum() / tot_loss_weights if tot_loss_weights else 0:.2%}), "
@@ -1550,6 +1701,13 @@ def make_kfold_loaders(cfg, arrays, meta, seed):
     )
     class_names = [c["name"] for c in meta["class_info"]]
     event_weights = np.asarray(arrays["fts"][:, -1])
+    log_negative_weights(
+        labels,
+        event_weights,
+        np.asarray(arrays["k"][:, 1]),
+        meta["class_info"],
+        negative_weights_mode(cfg),
+    )
     clsw = np.asarray(arrays["clsw"][:, 0])
     clsw_bal = np.asarray(arrays["clsw_bal"][:, 0])
     for name, idx, cw in [
@@ -1564,6 +1722,7 @@ def make_kfold_loaders(cfg, arrays, meta, seed):
             cw[idx],
             class_names,
             event_ids=idx,
+            negative_weights=negative_weights_mode(cfg),
         )
     log_overlap(train_idx, val_idx, test_idx)
     batch_size = cfg.batch_size
@@ -1655,6 +1814,8 @@ def kfold_cache_hash(cfg):
     }
     # the seed can be given as a string from the command line
     values["seed"] = int(values["seed"])
+    # changes the class weights (and the normalization per dataset)
+    values["negative_weights"] = negative_weights_mode(cfg)
     return hashlib.sha256(
         json.dumps(values, sort_keys=True, default=str).encode()
     ).hexdigest()

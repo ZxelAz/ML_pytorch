@@ -48,6 +48,8 @@ This trains the model, evaluates it on the test set and makes the plots. On the 
 ./jobs/run_training.sh -c /full/path/config.yml -o /full/path/outdir [-n 20 -g 4 --ratio]
 ```
 
+In a multi-class config, each class can read its event weights from its own column with `weight_column` (default `weight`), e.g. the morphing weights of the data (see [Configuration](docs/configuration.md#multi-class)). Negative event weights are treated in the training according to `negative_weights`: `clamp` (set to 0, default), `abs` (absolute value) or `keep` (signed); the ROC curves always use the signed weights.
+
 ## Repository layout
 
 ```

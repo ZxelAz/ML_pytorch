@@ -8,6 +8,8 @@ import random
 import time
 import logging
 
+from ml_pytorch.utils.dataset import negative_weights_mode, treat_negative_weights
+
 logger = logging.getLogger(__name__)
 
 DEBUG = False
@@ -149,6 +151,7 @@ def loop_one_batch(
     all_weights,
     all_kl_values,
     type_eval,
+    negative_weights="clamp",
 ):
     # NOTE: the running/total sums are accumulated as tensors on the device and
     # converted to python numbers only when printed, to avoid a GPU-CPU
@@ -162,7 +165,9 @@ def loop_one_batch(
 
     event_weights = inputs[:, -1]
     inputs = inputs[:, :-1]
-    weights = (event_weights * class_weights.flatten()).clamp(min=0)
+    weights = treat_negative_weights(
+        event_weights * class_weights.flatten(), negative_weights
+    )
 
     # build the autograd graph only when training
     with torch.set_grad_enabled(train):
@@ -417,6 +422,7 @@ def train_val_one_epoch(
             all_weights,
             all_kl_values,
             None,
+            negative_weights_mode(cfg),
         )
 
     if train:
@@ -509,7 +515,15 @@ def copy_input_variables_file(cfg, out_dir):
             shutil.copy(spec.origin, out_dir)
 
 
-def eval_model(model, loader, loss_fn, type_eval, device, best_epoch):
+def eval_model(
+    model,
+    loader,
+    loss_fn,
+    type_eval,
+    device,
+    best_epoch,
+    negative_weights="clamp",
+):
     # Test the model by running it on the test set
     running_loss = 0.0
     tot_loss = 0.0
@@ -565,6 +579,7 @@ def eval_model(model, loader, loss_fn, type_eval, device, best_epoch):
             all_weights,
             all_kl_values,
             type_eval,
+            negative_weights,
         )
 
     avg_loss = float(tot_loss) / len(loader)

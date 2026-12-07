@@ -48,6 +48,9 @@ background_dataset: [GluGlutoHHto4B_kl-1p00_kt-1p00_c2-0p00__2022_postEE]
 # Multi-class layout. If set, it replaces the signal_*/background_* options
 # above: each entry defines one class (and one output node of the model) as
 #   <class name>: {sample: [...], region: [...], dataset: [...], lbl: <int>}
+# and optionally weight_column: <column>, the column with the event weights of
+# the class (default: weight), e.g. the background morphing weights of the
+# data. Only the files of that class need to have the column.
 # The classes are ordered by lbl. With more than two classes a model whose
 # get_model accepts num_classes is needed (e.g. DNN_multiclass_model).
 # See configs/hh4b_sig_bkg_classifier/example_DNN_config_multiclass.yml.
@@ -231,13 +234,30 @@ kfold_prepare: False
 # such that the total sum of weights is the same for the two classes and the
 # average event weight is 1:
 #   class_weight = (N_sig + N_bkg) / (2 * sum(w_class))
+# where the sum is of the weights with the negative ones treated as in the loss
+# (negative_weights).
 
 # If True, the weights of every individual dataset are normalized such that
-# sum(w) = 1 for each dataset (summing over all its regions) before the class
+# sum(w) = 1 for each dataset (summing over all its regions, with the negative
+# weights treated as in the loss, see negative_weights) before the class
 # balancing. In this way every dataset contributes equally within its class,
 # while the class balancing still makes the total sum of weights of signal
-# and background equal.
+# and background equal. Not applied to the classes with their own weight_column
+# (see classes), whose datasets keep their relative weights.
 normalize_weights_per_dataset: False
+
+# How the negative event weights are used in the training and validation (loss
+# and accuracy):
+#   clamp: set to 0, i.e. the events are ignored
+#   abs  : their absolute value is used, also in the overtraining check
+#          (training vs test score distributions)
+#   keep : used with their sign
+# The class weights and the normalization per dataset are computed from the
+# weights treated in the same way, so that the classes (and datasets) are
+# balanced in the loss.
+# The ROC and calibration curves and the significance always use the signed
+# weights.
+negative_weights: clamp
 
 # Class balancing via resampling. Only one of them can be True. When any of
 # them is used, the class weights above are set to 1. The number of events,

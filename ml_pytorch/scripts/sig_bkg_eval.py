@@ -8,6 +8,7 @@ import argparse
 import numpy as np
 import mplhep as hep
 from scipy import stats
+from omegaconf import OmegaConf
 from sklearn.metrics import roc_curve, roc_auc_score, auc, brier_score_loss
 
 from hist import Hist
@@ -31,9 +32,12 @@ SIG_COLOR = CMS_COLORS[1]
 # class names are matched with the class names of the config, ignoring the case
 # and any non-alphanumeric character. Missing classes/datasets are skipped.
 SIG_OVER_BKG = [
+    # Boosted
     ("ggF_SM", "GGF", "c2-0p00-kl-1p00-kt-1p00", ["QCD", "TTbar"]),
     ("VBF_SM", "VBF", "CV-1-C2V-1-C3-1", ["QCD", "TTbar"]),
     ("VBF_k2V0", "VBF", "CV-1-C2V-0-C3-1", ["QCD", "TTbar"]),
+    # Resolved
+    ("ggF_SM", "ggF", "c2-0p00-kl-1p00-kt-1p00", ["DATA"]),
 ]
 
 
@@ -469,6 +473,7 @@ def plot_sig_bkg_distributions(
     class_info=None,
     kl_bkg_str=None,
     lumitext=LUMITEXT,
+    abs_weights=False,
 ):
     # Dispatch to the multi-class variant when the output has more than one
     # score column (i.e. C >= 3 class probabilities are stored).
@@ -483,6 +488,7 @@ def plot_sig_bkg_distributions(
             comet_logger=comet_logger,
             kl_bkg_str=kl_bkg_str,
             lumitext=lumitext,
+            abs_weights=abs_weights,
         )
         return
 
@@ -671,6 +677,8 @@ def plot_sig_bkg_distributions(
         # The histograms are filled with weights normalized to unit integral,
         # so that the four distributions can be compared with each other.
         def normalized_hist(scores, weights):
+            if abs_weights:
+                weights = np.abs(weights)
             h = Hist.new.Reg(50, 0, 1, name="score").Weight()
             total = np.sum(weights)
             h.fill(scores, weight=weights / total if total else weights)
@@ -1008,10 +1016,13 @@ def plot_kl_distributions(
     dataset_idx_train=None,
     dataset_idx_test=None,
     save_roc=False,
+    abs_weights=False,
 ):
     """Plot the score distributions, ROC and calibration curves of the
     training and test scores. The ROC points are saved (tpr_fpr*.npz) only
-    with save_roc."""
+    with save_roc. With abs_weights the score distributions (overtraining
+    check) use the absolute weights; the ROC and calibration curves and the
+    significance always use the signed ones."""
     if rescale is None:
         rescale = []
 
@@ -1074,6 +1085,7 @@ def plot_kl_distributions(
                 class_info=class_info,
                 kl_bkg_str=kl_bkg_str,
                 lumitext=lumitext,
+                abs_weights=abs_weights,
             )
             if n_score > 1 and sig_over_bkg:
                 plot_multiclass_sig_over_bkg(
@@ -1088,6 +1100,7 @@ def plot_kl_distributions(
                     lumitext=lumitext,
                     dataset_idx_train=train_dataset_idx,
                     dataset_idx_test=test_dataset_idx,
+                    abs_weights=abs_weights,
                 )
 
         if do_roc:
@@ -1129,6 +1142,7 @@ def plot_multiclass_distributions(
     comet_logger=None,
     kl_bkg_str=None,
     lumitext=LUMITEXT,
+    abs_weights=False,
 ):
     """Plot, for each output node, the distribution of its score split by true
     class, using :class:`HEPPlotter` so the style matches the binary plots.
@@ -1148,6 +1162,8 @@ def plot_multiclass_distributions(
     )
 
     def normalized_hist(scores, weights):
+        if abs_weights:
+            weights = np.abs(weights)
         h = Hist.new.Reg(30, 0, 1, name="score").Weight()
         total = np.sum(weights)
         h.fill(scores, weight=weights / total if total else weights)
@@ -1414,7 +1430,8 @@ def plot_per_dataset_roc_curves(
 
     n_score, label_col, weight_col, kl_col = get_layout(score_lbl_tensor_test)
     labels = score_lbl_tensor_test[:, label_col].astype(int)
-    abs_weights = abs(score_lbl_tensor_test[:, weight_col])
+    # signed weights: the events with negative weights are subtracted
+    weights = score_lbl_tensor_test[:, weight_col]
     kl_values = score_lbl_tensor_test[:, kl_col]
     dataset_idx_test = np.asarray(dataset_idx_test).astype(int)
     annotation = rf"bkg $\kappa_\lambda$ = {kl_bkg_str}" if kl_bkg_str else None
@@ -1442,10 +1459,8 @@ def plot_per_dataset_roc_curves(
                 print(f"No test events for dataset {dataset}: skipping its ROC.")
                 continue
             scores = score_lbl_tensor_test[mask, c_idx]
-            fpr, tpr, _ = roc_curve(sub_labels, scores, sample_weight=abs_weights[mask])
-            roc_auc = roc_auc_score(
-                sub_labels, scores, sample_weight=abs_weights[mask]
-            )
+            fpr, tpr, _ = roc_curve(sub_labels, scores, sample_weight=weights[mask])
+            roc_auc = my_roc_auc(sub_labels, scores, sample_weight=weights[mask])
 
             short_name = _short_dataset_name(dataset)
             print(f"{c['name']} {short_name} vs rest: AUC = {roc_auc:.3f}")
@@ -1492,7 +1507,8 @@ def plot_multiclass_sig_over_bkg_roc_curves(
     Produces ``roc_sig_over_bkg_<name>`` per entry."""
     n_score, label_col, weight_col, _ = get_layout(score_lbl_tensor_test)
     labels = score_lbl_tensor_test[:, label_col].astype(int)
-    abs_weights = abs(score_lbl_tensor_test[:, weight_col])
+    # signed weights: the events with negative weights are subtracted
+    weights = score_lbl_tensor_test[:, weight_col]
     annotation = rf"bkg $\kappa_\lambda$ = {kl_bkg_str}" if kl_bkg_str else None
     roc_info_dict = {}
 
@@ -1510,8 +1526,8 @@ def plot_multiclass_sig_over_bkg_roc_curves(
         d_test = _sig_over_bkg_discriminant(
             score_lbl_tensor_test[mask], sig_idx, bkg_idxs
         )
-        fpr, tpr, _ = roc_curve(roc_labels, d_test, sample_weight=abs_weights[mask])
-        roc_auc = roc_auc_score(roc_labels, d_test, sample_weight=abs_weights[mask])
+        fpr, tpr, _ = roc_curve(roc_labels, d_test, sample_weight=weights[mask])
+        roc_auc = my_roc_auc(roc_labels, d_test, sample_weight=weights[mask])
 
         sig_label = sig_name
         bkg_label = " + ".join(_class_label(class_info, b) for b in bkg_idxs)
@@ -1554,6 +1570,7 @@ def plot_multiclass_sig_over_bkg(
     lumitext=LUMITEXT,
     dataset_idx_train=None,
     dataset_idx_test=None,
+    abs_weights=False,
 ):
     """For every entry of ``sig_over_bkg`` build the discriminant
 
@@ -1569,6 +1586,8 @@ def plot_multiclass_sig_over_bkg(
     n_score, label_col, weight_col, _ = get_layout(score_lbl_tensor_test)
 
     def normalized_hist(scores, weights):
+        if abs_weights:
+            weights = np.abs(weights)
         h = Hist.new.Reg(30, 0, 1, name="score").Weight()
         total = np.sum(weights)
         h.fill(scores, weight=weights / total if total else weights)
@@ -1805,6 +1824,13 @@ def main():
     except KeyError:
         dataset_idx_train = dataset_idx_test = None
 
+    # negative_weights option of the training, from its saved config
+    cfg_file = f"{args.input_dir}/config_parameters.yml"
+    abs_weights = (
+        os.path.exists(cfg_file)
+        and OmegaConf.load(cfg_file).get("negative_weights", "clamp") == "abs"
+    )
+
     sig_over_bkg = []
     for entry in args.sig_over_bkg:
         name, sig_spec, bkgs = entry.split("=", 2)
@@ -1851,6 +1877,7 @@ def main():
         dataset_idx_train=dataset_idx_train,
         dataset_idx_test=dataset_idx_test,
         save_roc=args.save_roc,
+        abs_weights=abs_weights,
     )
 
 

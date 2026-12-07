@@ -21,6 +21,7 @@ from ml_pytorch.utils.dataset import (
     kfold_test_info,
     load_data,
     loaders_to_device,
+    negative_weights_mode,
 )
 from ml_pytorch.utils.early_stopper import EarlyStopper
 from ml_pytorch.utils.lumitext import get_lumitext
@@ -916,6 +917,7 @@ def main():
             "training",
             device,
             eval_epoch,
+            negative_weights_mode(cfg),
         )
 
         logger.info("\n")
@@ -932,6 +934,7 @@ def main():
             "test",
             device,
             eval_epoch,
+            negative_weights_mode(cfg),
         )
         logger.info("================================")
         logger.info(
@@ -994,6 +997,7 @@ def main():
                 dataset_idx_train=dataset_idx_train,
                 dataset_idx_test=dataset_idx_test,
                 save_roc=bool(cfg.save_roc),
+                abs_weights=negative_weights_mode(cfg) == "abs",
             )
             plot_kl_distributions_with_fallback(
                 score_lbl_array_train,

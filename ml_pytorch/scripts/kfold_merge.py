@@ -867,6 +867,7 @@ def merge_kfold(
             dataset_idx_train=merged["dataset_idx_train"],
             dataset_idx_test=merged["dataset_idx_test"],
             save_roc=bool(cfg.get("save_roc", False)),
+            abs_weights=cfg.get("negative_weights", "clamp") == "abs",
         )
 
     if not onnx_only and plots and cfg.get("history", False):
