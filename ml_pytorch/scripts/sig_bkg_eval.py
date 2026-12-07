@@ -24,21 +24,55 @@ CMS_COLORS = [cycle["color"] for cycle in hep.style.CMS["axes.prop_cycle"]]
 BKG_COLOR = CMS_COLORS[0]
 SIG_COLOR = CMS_COLORS[1]
 
-# Multi-class only: (name, signal class, signal dataset, [backgrounds]) for
-# which the p(signal) / (p(signal) + sum_b p(b)) discriminant is plotted, using
-# the output node of the signal class. Only the signal events of the given
-# dataset (matched with the short dataset name, see _short_dataset_name) are
-# used as signal, or all the events of the class if the dataset is None. The
-# class names are matched with the class names of the config, ignoring the case
-# and any non-alphanumeric character. Missing classes/datasets are skipped.
-SIG_OVER_BKG = [
+# Multi-class only: discriminants D = p(signal) / (p(signal) + sum_b p(b)) to
+# plot, built from the output nodes of the signal and background classes.
+#   {<name>: {"signal": {"class": ..., "dataset": ..., "label": ...},
+#             "backgrounds": [{"class": ..., "dataset": ..., "label": ...}, ...]}}
+# * <name>: used for the output file names (roc_sig_over_bkg_<name>,
+#   sig_over_bkg_<name>) and as the default label of the signal.
+# * "class": class name of the config, matched ignoring the case and any
+#   non-alphanumeric character.
+# * "dataset" (optional, None = all the events of the class): only the events
+#   of the first dataset of the class whose name contains this string are used.
+# * "label" (optional): name in the legends/axis labels. Defaults to <name> for
+#   the signal and to the class name for the backgrounds.
+# The signal class must not be among the background classes. Entries whose
+# classes/datasets are missing in the training are skipped, so boosted and
+# resolved entries can coexist.
+SIG_OVER_BKG = {
     # Boosted
-    ("ggF_SM", "GGF", "c2-0p00-kl-1p00-kt-1p00", ["QCD", "TTbar"]),
-    ("VBF_SM", "VBF", "CV-1-C2V-1-C3-1", ["QCD", "TTbar"]),
-    ("VBF_k2V0", "VBF", "CV-1-C2V-0-C3-1", ["QCD", "TTbar"]),
+    "ggF_SM": {
+        "signal": {"class": "GGF", "dataset": "c2-0p00-kl-1p00-kt-1p00"},
+        "backgrounds": [{"class": "QCD"}, {"class": "TTbar"}],
+    },
+    "VBF_SM": {
+        "signal": {"class": "VBF", "dataset": "CV-1-C2V-1-C3-1"},
+        "backgrounds": [{"class": "QCD"}, {"class": "TTbar"}],
+    },
+    "VBF_k2V0": {
+        "signal": {"class": "VBF", "dataset": "CV-1-C2V-0-C3-1"},
+        "backgrounds": [{"class": "QCD"}, {"class": "TTbar"}],
+    },
     # Resolved
-    ("ggF_SM", "ggF", "c2-0p00-kl-1p00-kt-1p00", ["DATA"]),
-]
+    "ggF_SM_vs_DATA": {
+        "signal": {
+            "class": "ggF",
+            "dataset": "kl-1p00_kt-1p00_c2-0p00",
+            "label": "ggF SM",
+        },
+        "backgrounds": [{"class": "data", "label": "DATA"}],
+    },
+    "VBF_SM_vs_DATA": {
+        "signal": {"class": "VBF", "dataset": "CV_1_C2V_1_C3_1", "label": "VBF SM"},
+        "backgrounds": [{"class": "data", "label": "DATA"}],
+    },
+    "VBF_SM_vs_ggF_SM": {
+        "signal": {"class": "VBF", "dataset": "CV_1_C2V_1_C3_1", "label": "VBF SM"},
+        "backgrounds": [
+            {"class": "ggF", "dataset": "kl-1p00_kt-1p00_c2-0p00", "label": "ggF SM"}
+        ],
+    },
+}
 
 
 def get_layout(score_lbl_tensor):
@@ -1347,61 +1381,48 @@ def _short_dataset_name(dataset):
 
 
 def _find_dataset_idx(class_info, class_idx, dataset):
-    """Return the index of ``dataset`` (matched with the short dataset name)
-    within the datasets of class ``class_idx``, or ``None`` if not found."""
+    """Index of the first dataset of class ``class_idx`` whose name contains
+    ``dataset``, or ``None`` if there is none."""
     for c in class_info or []:
-        if not isinstance(c, dict) or int(c["class_idx"]) != class_idx:
-            continue
-        for d_idx, d in enumerate(c.get("datasets", [])):
-            if _short_dataset_name(d) == dataset:
-                return d_idx
+        if isinstance(c, dict) and int(c["class_idx"]) == class_idx:
+            for d_idx, d in enumerate(c.get("datasets", [])):
+                if dataset in d:
+                    return d_idx
     return None
 
 
 def _resolve_sig_over_bkg(sig_over_bkg, class_info, n_score, dataset_idx=None):
-    """Yield ``(name, bkg_names, sig_idx, bkg_idxs, sig_dataset_idx)`` for every
-    entry of ``sig_over_bkg`` whose classes (and signal dataset, if given)
-    exist and are within the output nodes. ``sig_dataset_idx`` is ``None``
-    when the whole signal class is used."""
-    available = [
-        c["name"] if isinstance(c, dict) else c.name for c in class_info or []
-    ]
-    for name, sig_class, sig_dataset, bkg_names in sig_over_bkg:
-        what = f"{name} / ({name} + {' + '.join(bkg_names)})"
-        sig_idx = _find_class_idx(class_info, sig_class)
-        bkg_idxs = [_find_class_idx(class_info, b) for b in bkg_names]
-        if sig_idx is None or None in bkg_idxs:
-            print(f"Skipping {what} plot: class not found among {available}")
-            continue
-        if max([sig_idx] + bkg_idxs) >= n_score:
-            print(
-                f"Skipping {what} plot: class index out of range of the "
-                f"{n_score} output nodes"
-            )
-            continue
-        sig_dataset_idx = None
-        if sig_dataset:
-            if dataset_idx is None:
-                print(f"Skipping {what} plot: no per-event dataset index")
+    """Yield ``(name, sig, bkgs)`` for every entry of ``sig_over_bkg`` (see
+    SIG_OVER_BKG) whose classes and datasets exist. ``sig`` and each element
+    of ``bkgs`` are dicts with the class index ``idx``, the dataset index
+    ``d_idx`` within the class (``None`` = whole class) and the ``label``."""
+    for name, entry in sig_over_bkg.items():
+        comps = []
+        for i, spec in enumerate([entry["signal"]] + entry["backgrounds"]):
+            idx = _find_class_idx(class_info, spec["class"])
+            dataset = spec.get("dataset")
+            d_idx = None
+            if dataset and idx is not None and dataset_idx is not None:
+                d_idx = _find_dataset_idx(class_info, idx, dataset)
+            if idx is None or idx >= n_score or (dataset and d_idx is None):
+                print(f"Skipping {name}: {spec['class']} {dataset or ''} not found")
+                break
+            label = spec.get("label") or (name if i == 0 else spec["class"])
+            comps.append({"idx": idx, "d_idx": d_idx, "label": label})
+        else:
+            sig, bkgs = comps[0], comps[1:]
+            if sig["idx"] in [b["idx"] for b in bkgs]:
+                print(f"Skipping {name}: the signal class is also a background")
                 continue
-            sig_dataset_idx = _find_dataset_idx(class_info, sig_idx, sig_dataset)
-            if sig_dataset_idx is None:
-                print(
-                    f"Skipping {what} plot: dataset {sig_dataset} not found "
-                    f"in class {sig_class}"
-                )
-                continue
-        yield name, bkg_names, sig_idx, bkg_idxs, sig_dataset_idx
+            yield name, sig, bkgs
 
 
-def _sig_over_bkg_masks(labels, dataset_idx, sig_idx, bkg_idxs, sig_dataset_idx):
-    """Return the ``(signal, background)`` event masks of a sig_over_bkg entry:
-    the events of the signal class (only those of ``sig_dataset_idx`` if not
-    ``None``) and those of the background classes."""
-    sig_mask = labels == sig_idx
-    if sig_dataset_idx is not None:
-        sig_mask &= np.asarray(dataset_idx).astype(int) == sig_dataset_idx
-    return sig_mask, np.isin(labels, bkg_idxs)
+def _component_mask(labels, dataset_idx, comp):
+    """Events of the class of ``comp``, only of its dataset if ``d_idx`` is set."""
+    mask = labels == comp["idx"]
+    if comp["d_idx"] is not None:
+        mask &= np.asarray(dataset_idx).astype(int) == comp["d_idx"]
+    return mask
 
 
 def plot_per_dataset_roc_curves(
@@ -1512,28 +1533,31 @@ def plot_multiclass_sig_over_bkg_roc_curves(
     annotation = rf"bkg $\kappa_\lambda$ = {kl_bkg_str}" if kl_bkg_str else None
     roc_info_dict = {}
 
-    for sig_name, bkg_names, sig_idx, bkg_idxs, sig_d_idx in _resolve_sig_over_bkg(
+    for name, sig, bkgs in _resolve_sig_over_bkg(
         sig_over_bkg, class_info, n_score, dataset_idx_test
     ):
-        sig_mask, bkg_mask = _sig_over_bkg_masks(
-            labels, dataset_idx_test, sig_idx, bkg_idxs, sig_d_idx
+        sig_mask = _component_mask(labels, dataset_idx_test, sig)
+        bkg_mask = np.any(
+            [_component_mask(labels, dataset_idx_test, b) for b in bkgs], axis=0
         )
         mask = sig_mask | bkg_mask
         roc_labels = sig_mask[mask].astype(int)
         if roc_labels.sum() == 0 or (1 - roc_labels).sum() == 0:
-            print(f"Skipping {sig_name} ROC: no signal or background test events")
+            print(f"Skipping {name} ROC: no signal or background test events")
             continue
         d_test = _sig_over_bkg_discriminant(
-            score_lbl_tensor_test[mask], sig_idx, bkg_idxs
+            score_lbl_tensor_test[mask],
+            sig["idx"],
+            sorted({b["idx"] for b in bkgs}),
         )
         fpr, tpr, _ = roc_curve(roc_labels, d_test, sample_weight=weights[mask])
         roc_auc = my_roc_auc(roc_labels, d_test, sample_weight=weights[mask])
 
-        sig_label = sig_name
-        bkg_label = " + ".join(_class_label(class_info, b) for b in bkg_idxs)
+        sig_label = sig["label"]
+        bkg_label = " + ".join(b["label"] for b in bkgs)
         print(f"{sig_label} vs {bkg_label}: AUC = {roc_auc:.3f}")
 
-        tag = _normalize_class_name(sig_name)
+        tag = _normalize_class_name(name)
         roc_info_dict[f"tpr_{tag}"] = tpr
         roc_info_dict[f"fpr_{tag}"] = fpr
         roc_info_dict[f"auc_{tag}"] = roc_auc
@@ -1599,26 +1623,28 @@ def plot_multiclass_sig_over_bkg(
     test_weights = score_lbl_tensor_test[:, weight_col]
     has_dataset_idx = dataset_idx_train is not None and dataset_idx_test is not None
 
-    for sig_name, bkg_names, sig_idx, bkg_idxs, sig_d_idx in _resolve_sig_over_bkg(
+    for name, sig, bkgs in _resolve_sig_over_bkg(
         sig_over_bkg,
         class_info,
         n_score,
         dataset_idx_test if has_dataset_idx else None,
     ):
-        tag = _normalize_class_name(sig_name)
-        xlabel = f"{sig_name} / ({' + '.join([sig_name] + bkg_names)}) score"
+        tag = _normalize_class_name(name)
+        all_labels = [c["label"] for c in [sig] + bkgs]
+        xlabel = f"{sig['label']} / ({' + '.join(all_labels)}) score"
 
-        d_train = _sig_over_bkg_discriminant(score_lbl_tensor_train, sig_idx, bkg_idxs)
-        d_test = _sig_over_bkg_discriminant(score_lbl_tensor_test, sig_idx, bkg_idxs)
-        sig_train, _ = _sig_over_bkg_masks(
-            train_labels, dataset_idx_train, sig_idx, bkg_idxs, sig_d_idx
+        bkg_idxs = sorted({b["idx"] for b in bkgs})
+        d_train = _sig_over_bkg_discriminant(
+            score_lbl_tensor_train, sig["idx"], bkg_idxs
         )
-        sig_test, _ = _sig_over_bkg_masks(
-            test_labels, dataset_idx_test, sig_idx, bkg_idxs, sig_d_idx
-        )
-        components = [(sig_name, sig_train, sig_test)] + [
-            (_class_label(class_info, b), train_labels == b, test_labels == b)
-            for b in bkg_idxs
+        d_test = _sig_over_bkg_discriminant(score_lbl_tensor_test, sig["idx"], bkg_idxs)
+        components = [
+            (
+                c["label"],
+                _component_mask(train_labels, dataset_idx_train, c),
+                _component_mask(test_labels, dataset_idx_test, c),
+            )
+            for c in [sig] + bkgs
         ]
 
         # --- distributions of the discriminant, training vs test ---
@@ -1776,14 +1802,11 @@ def main():
     parser.add_argument(
         "--sig-over-bkg",
         nargs="+",
-        default=[
-            f"{name}={sig_class}{':' + dataset if dataset else ''}={'+'.join(bkgs)}"
-            for name, sig_class, dataset, bkgs in SIG_OVER_BKG
-        ],
+        default=None,
         help="Multi-class only: signal / (signal + sum of backgrounds) "
-        "discriminants to plot, given as NAME=CLASS[:DATASET]=BKG1+BKG2 with the "
-        "class names of the config and the short name of a dataset of the "
-        "signal class (default: %(default)s).",
+        "discriminants to plot, given as NAME=CLASS[:DATASET]=BKG1[:DATASET]+BKG2"
+        "[:DATASET] with the class names of the config and a substring of the "
+        "dataset names (default: the SIG_OVER_BKG dictionary of this script).",
     )
 
     parser.add_argument(
@@ -1831,11 +1854,19 @@ def main():
         and OmegaConf.load(cfg_file).get("negative_weights", "clamp") == "abs"
     )
 
-    sig_over_bkg = []
-    for entry in args.sig_over_bkg:
-        name, sig_spec, bkgs = entry.split("=", 2)
-        sig_class, _, dataset = sig_spec.partition(":")
-        sig_over_bkg.append((name, sig_class, dataset or None, bkgs.split("+")))
+    def class_dataset(spec):
+        cls, _, dataset = spec.partition(":")
+        return {"class": cls, "dataset": dataset or None}
+
+    sig_over_bkg = SIG_OVER_BKG
+    if args.sig_over_bkg:
+        sig_over_bkg = {}
+        for entry in args.sig_over_bkg:
+            name, sig_spec, bkgs = entry.split("=", 2)
+            sig_over_bkg[name] = {
+                "signal": class_dataset(sig_spec),
+                "backgrounds": [class_dataset(b) for b in bkgs.split("+")],
+            }
 
     # resolve background kl values to plot
     try:
