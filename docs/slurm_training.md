@@ -7,23 +7,28 @@ Back to the [main README](../README.md).
 `jobs/run_training.sh` is a self-submitting script that handles any config, any number of trainings, and any number of parallel Slurm nodes. It self-submits to Slurm when called directly (no `sbatch` needed).
 
 ```bash
-./jobs/run_training.sh --config /full/path/config.yml --outdir /full/path/outdir [OPTIONS]
+./jobs/run_training.sh --config /full/path/config.yml [--outdir /full/path/outdir] [OPTIONS]
 
 Required:
   -c, --config FILE       Full path to YAML config file
-  -o, --outdir DIR        Full path to output directory
 
 Optional:
+  -o, --outdir DIR        Full path to output directory. Default, for a config
+                          configs/<type>/<path>.yml of the repository: out/kfold/<path> with
+                          --k-folds, otherwise out/bkg_reweighting/<path> (hh4b_bkg_reweighting)
+                          or out/sig_bkg_classifier/<path> (hh4b_sig_bkg_classifier)
   -n, --n-trainings INT   Total number of trainings (default: 1)
   -p, --nodes INT         Number of parallel Slurm nodes/array jobs (default: 1)
   -s, --init-seed INT     Starting random seed (default: 0)
   --ratio                 Average-ratio ONNX aggregation (ml_onnx -ar), e.g. for bkg reweighting
+  --merge mean|median     Combine the trainings/folds with their mean or median (default: merge of the config)
   -k, --k-folds INT       K-fold training: one training per fold (same seed), in OUTDIR/fold_<k>,
                           merged with ml_kfold_merge (see "K-fold training" in the main README); the events are
                           loaded once in OUTDIR/kfold_cache and shared by the folds
   --no-kfold-cache        K-fold: every fold loads the events itself
   --prepare-job           K-fold in several jobs: CPU prepare job, array of GPU fold jobs
                           (--folds-per-job folds each), CPU merge job, chained
+  --max-jobs INT          at most INT fold jobs (array tasks) running at the same time
   --prepare-only / --folds LIST / --merge-only
                           the same steps submitted one at a time (see "K-fold in several jobs" in the main README)
   --cache-dir DIR         shared k-fold cache (default OUTDIR/kfold_cache_shared), --keep-cache
@@ -128,8 +133,7 @@ The models are small DNNs, so the training is limited by the data loading and th
 - `tf32: True` (default) speeds up the matrix multiplications on Ampere or newer GPUs.
 - Multiple GPUs: one GPU is enough to saturate a single small training, and `--gpus 0,1` (DataParallel) is usually *slower*. Use the GPUs to run several trainings (seeds) at the same time with `run_training.sh --gpus-per-node`. Several trainings can also share one GPU.
 - K-fold with large datasets: every fold is a separate process that loads all the events into RAM. The number of folds that can run at the same time on a node is usually limited by its RAM, not by its GPUs. With the k-fold cache (the default in `run_training.sh`) the events are loaded once and shared, so all the folds can run on one node. For example, `-k 20 -g 8 --cpus 40 --mem-per-cpu 6000` runs 20 folds on one 8-GPU node; see `configs/hh4b_bkg_reweighting/DNN_12_01_03_*_kfold20.yml`. Measure the memory with `sacct -j <job id> --format=MaxRSS`.
-- After all trainings finish, the best ONNX model from each run is copied to `best_models/` and `ml_onnx` is called to aggregate them. With `--ratio` the `-ar` flag is passed (average ratio, used for background reweighting); without it, a plain aggregation is performed.
-- The input variable name is read automatically from the training config YAML (`input_variables` field).
+- After all trainings finish, the best ONNX model from each run is copied to `best_models/` and `ml_onnx --config <config>` is called to combine them. The input variables, `onnx_ratio`, `morphing_alpha(_den)` and `merge` are read from the config; `--ratio`, `--merge` and `--alpha` override them. Without ratio, the outputs of the models are combined; with `onnx_ratio`/`--ratio` their ratios (binary reweighting); with `morphing_alpha` the multiclass morphing weights.
 - If `jobs/comet_token.key` exists, Comet ML logging is enabled automatically (see [COMET integration](../README.md#comet-integration)).
 
 ## Legacy per-use-case scripts

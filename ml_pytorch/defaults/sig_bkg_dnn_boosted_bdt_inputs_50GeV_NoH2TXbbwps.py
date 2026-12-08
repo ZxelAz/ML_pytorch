@@ -2,7 +2,7 @@ from collections import OrderedDict
 
 dnn_input_variables = OrderedDict(
     {
-        "n_vbf_cand_jets": ["events", "nJetGoodVBFGood"],
+        "n_vbf_cand_jets": ["events", "nJetGoodVBF"],
         "vbf_cand_jets_pt_jet0": ["JetGoodVBFGood:0", "pt"],
         "vbf_cand_jets_eta_jet0": ["JetGoodVBFGood:0", "eta"],
         "vbf_cand_jets_phi_jet0": ["JetGoodVBFGood:0", "phi"],

@@ -183,6 +183,22 @@ def log_sumw_per_dataset(weights_list, dataset_names, step):
         logger.info(f"sum of weights of dataset {name} {step}: {sumw}")
 
 
+def clip_negative_weights(weights, name):
+    """Set the negative event weights to 0, logging how many there are and
+    their sum. Done at loading, before any normalisation, so that the
+    normalisations and the class balancing use the same weights as the loss."""
+    weights = np.asarray(weights)
+    negative = weights < 0
+    n_neg = int(negative.sum())
+    if n_neg:
+        logger.info(
+            f"Dataset {name}: setting {n_neg} negative weights of {len(weights)} "
+            f"to 0 (sum of the negative weights {weights[negative].sum():.6g}, "
+            f"of all the weights {weights.sum():.6g})"
+        )
+    return np.where(negative, 0.0, weights).astype(weights.dtype, copy=False)
+
+
 def normalize_weights_per_dataset(weights_list, dataset_names):
     """
     Normalize the weights of each dataset so that sum(w) = 1 for each of them.
@@ -306,6 +322,7 @@ def get_variables(
     k_folds=0,
     event_parity=None,
     event_parity_column="events_event",
+    clip_negative=True,
 ):
     """Load the input features and weights for a single class.
 
@@ -317,6 +334,9 @@ def get_variables(
 
     If ``event_parity`` is "even" or "odd", only the events with that parity of
     the ``event_parity_column`` column are kept (parquet only).
+
+    With ``clip_negative`` the negative event weights are set to 0 right after
+    loading, before the normalisation of the weights.
     """
     if event_parity not in (None, "even", "odd"):
         raise ValueError(f"event_parity must be even, odd or null, got {event_parity}")
@@ -482,6 +502,10 @@ def get_variables(
                 if matching_dataset in file["sum_genweights"]
                 else 1
             )
+            if clip_negative:
+                variables_array["weights"] = clip_negative_weights(
+                    ak.to_numpy(variables_array["weights"]), matching_dataset
+                )
 
             # add the kl value
             variables_array["kl"] = np.full(len(variables_array), kl_val)
@@ -714,6 +738,10 @@ def get_variables(
         for key in keys:
             concat[key] = np.concatenate([var[key].value for var in vars_array], axis=0)
         vars_array = concat
+        if clip_negative:
+            weights = [
+                clip_negative_weights(w, name) for w, name in zip(weights, dataset_names)
+            ]
         if normalize_per_dataset:
             log_sumw_per_dataset(
                 weights,
@@ -1039,6 +1067,7 @@ def load_data(cfg, seed):
             k_folds,
             cfg.get("event_parity", None),
             cfg.get("event_parity_column", "events_event"),
+            bool(cfg.get("clip_negative_weights", True)),
         )
         if X_per_class and X_class[0].shape[0] != X_per_class[0][0].shape[0]:
             raise ValueError(
@@ -1651,6 +1680,7 @@ KFOLD_CACHE_KEYS = [
     "pad_value",
     "event_parity",
     "event_parity_column",
+    "clip_negative_weights",
 ]
 
 

@@ -169,11 +169,14 @@ A ready-to-edit multi-class example is provided at `configs/hh4b_sig_bkg_classif
 | `data_format` | `coffea`, `parquet`, or `root` |
 | `data_dirs` | list of directories containing the input files (`.coffea` files / parquet config) |
 | `parquet_dir` | parquet only: directory of the parquet files to use instead of the `save_chunk` one in the `config.json` of `data_dirs` (single `data_dir` only), e.g. the output of `merge_parquet.py` of AnalysisConfigs ([Merge the parquet chunks](#merge-the-parquet-chunks)) |
+| `clip_negative_weights` | set the negative event weights to 0 when loading the events (default `True`), before the weight normalisations and the class balancing, so that these use the same weights as the loss |
 | `oversample_split`, `split_oversample`, `undersample` | binary-only class balancing strategies |
 | `eval`, `roc`, `histos`, `history`, `onnx` | toggle the post-training outputs |
 | `gpus` | comma-separated GPU indices, or unset for CPU |
 | `seed` | seed of all the randomness (python, numpy and torch, also on GPU): event shuffling, splits, folds, oversampling, weight initialisation and dropout. Resumed trainings (`--load-model`) continue exactly as uninterrupted ones, since the checkpoints store the random generator, scheduler and early-stopper states. Bitwise identical on CPU; on GPU also needs `deterministic` |
 | `k_folds`, `fold`, `kfold_split`, `kfold_event_column`, `kfold_onnx`, `onnx_ratio`, `kfold_cache` | k-fold training, see [K-fold training](#k-fold-training) |
+| `merge` | `mean` (default) or `median`: how the models (folds, or the trainings combined by `ml_onnx`) are combined, event by event. For the reweighting the ratio/morphing weight of every model is computed first and then combined |
+| `morphing_alpha`, `morphing_alpha_den` | multiclass morphing only: ttbar ratio `N_ttbar / N_data` of the numerator and denominator regions (from `ml_alpha`: full value or the 4-decimal value of its table), see [Boosted HH4b: multiclass background morphing](#boosted-hh4b-multiclass-background-morphing) |
 | `shuffle_train` | reshuffle the training events at every epoch (default `False`; also with `data_on_gpu` and k-fold). The permutations come from the torch generator seeded with `seed`, so they are reproducible, also for resumed trainings. Validation and test are never shuffled |
 | `n_best_checkpoints` | number of best-epoch checkpoints (`state_dict/model_<epoch>_state_dict.pt`) kept on disk (default `5`): when a new best epoch is saved the oldest ones are removed. The last-epoch checkpoint is always kept as well. `0` keeps all of them |
 | `deterministic` | use only deterministic algorithms, so that trainings with the same seed are identical also on GPU (slower) |
@@ -365,6 +368,7 @@ k_folds: 5
 kfold_split: random          # or: event
 kfold_event_column: event    # used with kfold_split: event
 onnx_ratio: False            # also build the average-of-ratios ONNX (reweighting)
+merge: mean                  # combine the folds with their mean or median
 kfold_onnx: average          # final ONNX model: average | event | median (see Outputs)
 train_fraction: 0.8          # the non-test events are split into training and
 val_fraction: 0.2            # validation with the ratio train : val
@@ -503,19 +507,19 @@ Notes:
   | --- | --- | --- |
   | `classifier` | the scores of the classifier | always |
   | `morphing_ratio` | the ratio of the outputs, `p/(1-p)` for one output node or `p1/p0` for two, for the binary background reweighting (equivalent to `ml_onnx -ar`) | with `onnx_ratio: True` or `--ratio` |
-  | `morphing_ttbar_subtracted` | the 4-node multiclass morphing weight with the ttbar subtraction, `relu(r0 - alpha r2) / relu(r1 - alpha_den r3)` (equivalent to `ml_onnx -ar -mc`, see [Boosted HH4b: multiclass background morphing](#boosted-hh4b-multiclass-background-morphing)). This is the **training weight**: the numerator is clipped to be >= 0 | with `morphing_alpha` (`--alpha`) |
-  | `morphing_ttbar_subtracted_template` | the **template weight**: the same weight without the clipping of the numerator, `(r0 - alpha r2) / (relu(r1 - alpha_den r3) + eps)`. It is negative where the ttbar subtraction overshoots, and equal to the training weight elsewhere (and everywhere for `alpha = 0`). Outputs `avg_w_template`, `med_w_template`, `w_template_fold_<k>`, `w_template` | with `morphing_alpha` (`--alpha`) |
+  | `morphing_ttbar_subtracted` | the 4-node multiclass morphing weight with the ttbar subtraction, `(r0 - alpha r2) / (relu(r1 - alpha_den r3) + eps)` (see [Boosted HH4b: multiclass background morphing](#boosted-hh4b-multiclass-background-morphing)). The numerator is **not clipped**: the weight is negative where the ttbar subtraction overshoots, which keeps the subtraction unbiased | with `morphing_alpha` (`--alpha`) |
+  | `morphing_ttbar_subtracted_clipped` | the same weight with the numerator clipped to be >= 0, `relu(r0 - alpha r2) / (relu(r1 - alpha_den r3) + eps)` (the default weight before, equivalent to `ml_onnx -ar -mc`). Equal to the default weight where `r0 - alpha r2 >= 0` (and everywhere for `alpha = 0`). Outputs `avg_w_clipped`, `med_w_clipped`, `w_clipped_fold_<k>`, `w_clipped` | with `morphing_alpha` (`--alpha`) |
 
   The combination says how the folds are combined:
 
   | combination | inputs | outputs |
   | --- | --- | --- |
-  | `average` | `args_0`, the input variables `(N, n_features)` float32 | the average over the folds (`avg_score` or `avg_w`). For the ratio and the morphing, the weight of every fold is computed first and then averaged, as `ml_onnx -ar` / `-ar -mc` do (for the morphing, the mean of `relu(r_0 - α r_2) / (relu(r_1 - α_den r_3) + eps)`, not the average numerator over the average denominator). Use it for events that were not used in the training |
-  | `median` | `args_0` | for each event, the **median over the folds of the weight** of each fold (`med_w`); only for `morphing_ratio`, `morphing_ttbar_subtracted` and `morphing_ttbar_subtracted_template`. The scores, numerators and denominators are not changed. Unlike the average, one fold with an outlying weight (e.g. a near-zero denominator) cannot move it. For an even K it is the mean of the two middle weights, and with K = 2 it is equal to the average |
+  | `average` | `args_0`, the input variables `(N, n_features)` float32 | the mean or median (`merge`) over the folds (`avg_score` or `avg_w`); for the ratio and the morphing, the weight of every fold (with its own division) is computed first and the weights are then combined, as `ml_onnx` does (for the morphing, not the average numerator over the average denominator). The file name keeps `average` also for `merge: median`. Use it for events that were not used in the training |
+  | `median` | `args_0` | for each event, the **median over the folds of the weight** of each fold (`med_w`), whatever `merge` is; only for `morphing_ratio`, `morphing_ttbar_subtracted` and `morphing_ttbar_subtracted_clipped`. The scores, numerators and denominators are not changed. Unlike the mean, one fold with an outlying weight (e.g. a near-zero denominator) cannot move it. For an even K it is the mean of the two middle weights, and with K = 2 it is equal to the average |
   | `all_folds` | `args_0` | the output of every fold separately, not averaged (`score_fold_<k>` or `w_fold_<k>`) |
   | `event_fold` | `args_0` and `event`, the event number `(N,)` int64 | the output of the fold `event % K`, the model that was **not** trained on the event. Use it for the events that were used in the training (e.g. the training regions); only with `kfold_split: event` |
 
-* **The final model** is the combined model chosen with `kfold_onnx`: `kfold_<type>_average.onnx`, `kfold_<type>_median.onnx` or `kfold_<type>_event_fold.onnx`, with type `morphing_ttbar_subtracted` with `morphing_alpha`, `morphing_ratio` with `onnx_ratio`, otherwise `classifier`. It is recorded, with its inputs, in `kfold/kfold_summary.yml` (`final_onnx`); no extra copy is written. With `morphing_alpha` the same combination of the template weight, `kfold_morphing_ttbar_subtracted_template_<combination>.onnx`, is recorded as `final_onnx_template`; `final_onnx` is always the training weight.
+* **The final model** is the combined model chosen with `kfold_onnx`: `kfold_<type>_average.onnx`, `kfold_<type>_median.onnx` or `kfold_<type>_event_fold.onnx`, with type `morphing_ttbar_subtracted` with `morphing_alpha`, `morphing_ratio` with `onnx_ratio`, otherwise `classifier`. It is recorded, with its inputs, in `kfold/kfold_summary.yml` (`final_onnx`); no extra copy is written. With `morphing_alpha` the same combination of the clipped weight, `kfold_morphing_ttbar_subtracted_clipped_<combination>.onnx`, is recorded as `final_onnx_clipped`; `final_onnx` is always the weight with the numerator not clipped (it can be negative).
   * `kfold_onnx: average` (default) gives the average over the folds. Use it when the model is applied to events that were not used in the training, e.g. the background reweighting applied in a separate region.
   * `kfold_onnx: median` gives the median over the folds of the weight, as an alternative to the average for events that were not used in the training. It needs `onnx_ratio` or `morphing_alpha`, otherwise there is no weight and the merge stops with an error.
   * `kfold_onnx: event` gives the event-number-aware model and needs `kfold_split: event`. Use it when the model is also applied to the training events, e.g. the sig/bkg or ggF/VBF classifiers. Events whose number was never seen in the training can be evaluated by any fold, so the same model works for them too.
@@ -638,8 +642,25 @@ region B for the mass direction.
 `data_dirs`; the numerator and denominator are the regions of the classes with `lbl` 0 and 1. It prints the table
 and the two alphas, and `--json <file>` saves them.
 
+**In the config.** Put the value of `ml_alpha` in the training config, either the full value or the one of the
+table rounded to 4 decimals (e.g. `0.1061`), with the way the models are combined:
+
+```yaml
+morphing_alpha: 0.10612614496381023   # region C
+morphing_alpha_den: 0.0               # no ttbar subtraction in the denominator
+merge: mean                           # or median
+```
+
+`ml_onnx --config` and the k-fold merge then build the morphing weight automatically. As a failsafe, they recompute
+the ttbar ratios from the first `data_dirs` of the config and stop if `morphing_alpha` (and a non-zero
+`morphing_alpha_den`) is neither **exactly** the value of the training data nor exactly its 4-decimal value of the
+table. They also stop if the directory does not
+exist, has no DATA/TT coffea outputs, or lacks the numerator or denominator region. Only without `data_dirs` the
+check is skipped; `ml_onnx --skip-alpha-check` switches it off. The ttbar ratio is only used for the 4-node
+multiclass morphing, never for the binary reweighting.
+
 **Automatically with `run_training.sh`.** With `--alpha`, the post-processing computes alpha with `ml_alpha` (saved
-in `<outdir>/alpha.json`) and passes it to the conversion:
+in `<outdir>/alpha.json`) and passes it to the conversion, instead of the value of the config:
 * `ml_onnx -ar -mc -al <alpha> -ald <alpha_den>` for the trainings with several seeds;
 * `ml_kfold_merge --alpha <alpha> --alpha-den <alpha_den>` with `--k-folds`. The final model,
   `kfold_onnx/kfold_morphing_ttbar_subtracted_average.onnx`, is then the morphing weight averaged over the folds (or, with `kfold_onnx: median`,
@@ -655,31 +676,38 @@ computed alpha of the denominator region is used.
 
 ### Merge the 20 models with the ttbar subtraction
 
-Run `ml_onnx` in multiclass mode inside the `best_models` folder of the training output:
+`run_training.sh` does this automatically. By hand, with the settings of the config:
 
 ```bash
-cd <output_folder>/best_models
-ml_onnx -i ./ -o ./ -ar -v <input_variables> -mc -al <alpha_num> -ald <alpha_den>
-
-# e.g.
-ml_onnx -i ./ -o ./ -ar -v bkg_morphing_dnn_boosted_bdt_inputs_50GeV -mc -al 0.1078 -ald 0.0
+ml_onnx -i <output_folder>/best_models -c <config_file>
+# or explicitly
+ml_onnx -i <output_folder>/best_models -c <config_file> -mc -al <alpha_num> -ald <alpha_den> --merge median
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `-ar` | average the ratios of the outputs of all the models in the folder |
-| `-v` | input-variables module used for the training (or `--config <config_file>` to read it from the config) |
-| `-mc` | 4-node multiclass model, in the class order above |
-| `-al` | alpha of the numerator region |
+| `-c` | training config: `input_variables`, `morphing_alpha`, `morphing_alpha_den`, `merge`, `onnx_ratio`, `data_dirs` |
+| `-v` | input-variables module, instead of the one of the config (one of the two is required, no default) |
+| `-ar` | combine the ratios of the outputs (implied by the multiclass morphing) |
+| `-mc` | 4-node multiclass model, in the class order above (implied by `morphing_alpha`) |
+| `-al` | alpha of the numerator region (config: `morphing_alpha`) |
 | `-ald` | alpha of the denominator region; `0.0` switches off the ttbar subtraction in the denominator |
+| `--merge` | `mean` or `median` of the weights of the models (config: `merge`) |
 
 The morphing weight of each model is
 
 $$w = \frac{\mathrm{relu}(r_0 - \alpha\, r_2)}{\mathrm{relu}(r_1 - \alpha_\mathrm{den}\, r_3)},$$
 
 i.e. the ttbar-subtracted data in the numerator region over the (ttbar-subtracted) data in the denominator region,
-and the weights of all the models are averaged. The result is saved as `best_models/average_model_from_onnx.onnx`,
-which is the `bkg_morphing_dnn` model to use in PocketCoffea.
+computed for every model first; the weights are then combined with their mean or median (`merge`). The result is
+saved as `best_models/average_model_from_onnx.onnx` (also for the median), which is the `bkg_morphing_dnn` model to
+use in PocketCoffea; `best_models/all_ratios_model_onnx.onnx` has the weight of every model. Both are checked against
+the input models on random inputs.
+
+`ml_onnx` clips the numerator as above. The k-fold merge (`ml_kfold_merge`) does not clip it in its default model,
+`kfold_morphing_ttbar_subtracted_<combination>.onnx`, so that weight can be negative where the ttbar subtraction
+overshoots. The clipped weight is saved next to it as `kfold_morphing_ttbar_subtracted_clipped_<combination>.onnx`
+(see [K-fold training](#k-fold-training)).
 
 ## Boosted HH4b: signal-vs-background classifier
 

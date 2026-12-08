@@ -124,7 +124,7 @@ fold: null
 #           number as second input does this automatically.
 kfold_split: random
 # Column with the event number, used with kfold_split: event.
-kfold_event_column: event
+kfold_event_column: events_event
 # Build also the ONNX models of the average of the ratio of the outputs of
 # the folds (p / (1 - p) for 1 output node, p1 / p0 for 2), used for the
 # background reweighting.
@@ -133,13 +133,14 @@ onnx_ratio: False
 # recorded in <output_dir>/kfold/kfold_summary.yml (final_onnx). The models
 # are saved as <output_dir>/kfold_onnx/kfold_<type>_<combination>.onnx, with
 # <type> classifier, morphing_ratio (onnx_ratio) or
-# morphing_ttbar_subtracted (morphing_alpha; the training weight, clipped
-# numerator) with its morphing_ttbar_subtracted_template (the template weight,
-# not clipped; recorded as final_onnx_template), and <combination> average,
-# all_folds (the outputs of every fold, not averaged) or event_fold; the
-# final model is kfold_<type>_average.onnx or kfold_<type>_event_fold.onnx:
-#   average: average over the folds of the outputs (of their ratio with
-#            onnx_ratio: True). For events not used in the training, e.g. the
+# morphing_ttbar_subtracted (morphing_alpha; the numerator is not clipped, so
+# the weight can be negative) with its morphing_ttbar_subtracted_clipped (the
+# numerator clipped to be >= 0; recorded as final_onnx_clipped), and
+# <combination> average, median, all_folds (the outputs of every fold, not
+# averaged) or event_fold; the final model is kfold_<type>_average.onnx,
+# kfold_<type>_median.onnx or kfold_<type>_event_fold.onnx:
+#   average: mean or median (merge) over the folds of the outputs (of their
+#            ratio with onnx_ratio: True). For events not used in the training, e.g. the
 #            background reweighting applied in a separate region.
 #   event  : the model of the fold event % k_folds, i.e. the one not trained
 #            on the event (second input: int64 event number). For events used
@@ -154,18 +155,30 @@ onnx_ratio: False
 #            Needs onnx_ratio or morphing_alpha. Its models are always saved
 #            next to the average ones when a weight is defined.
 kfold_onnx: average
-# K-fold, 4-node multiclass morphing (classes data num., data den., ttbar
-# num., ttbar den., see the README): ttbar fraction alpha = N_ttbar / N_data of
-# the numerator region and of the denominator region (computed by ml_alpha,
-# or automatically by jobs/run_training.sh --alpha). If morphing_alpha is set,
-# the final k-fold ONNX model is the morphing weight
-#   w = relu(r_0 - alpha * r_2) / relu(r_1 - alpha_den * r_3)
-# (averaged over the folds as ml_onnx -ar -mc does, or of the fold of the
-# event with kfold_onnx: event, or the median over the folds of the weight of
-# each fold with kfold_onnx: median). morphing_alpha_den 0.0 switches off the ttbar
-# subtraction in the denominator.
+# 4-node multiclass morphing (classes data num., data den., ttbar num., ttbar
+# den., see the README), for the k-fold merge and for ml_onnx: ttbar ratio
+# alpha = N_ttbar / N_data of the numerator region (morphing_alpha) and of the
+# denominator region (morphing_alpha_den), computed by ml_alpha. If
+# morphing_alpha is set, the final ONNX model is the morphing weight
+#   w = (r_0 - alpha * r_2) / relu(r_1 - alpha_den * r_3)
+# (the numerator is not clipped: w is negative where the ttbar subtraction
+# overshoots; the k-fold merge saves also the clipped weight, with
+# relu(r_0 - alpha * r_2), as kfold_morphing_ttbar_subtracted_clipped_*; ml_onnx
+# still uses the clipped weight) computed for every model (training or fold)
+# and then combined with merge (or of the fold of the event with kfold_onnx:
+# event, or the median over the folds with kfold_onnx: median). morphing_alpha
+# 0.0 gives the morphing without ttbar subtraction, morphing_alpha_den 0.0
+# switches off the ttbar subtraction in the denominator. jobs/run_training.sh
+# --alpha computes them with ml_alpha instead and overrides these values.
 morphing_alpha: null
 morphing_alpha_den: 0.0
+# How the models are combined into the final ONNX model, event by event: the
+# mean or the median of their outputs (of their ratios / morphing weights for
+# the reweighting, each computed for every model first). Used by the k-fold
+# merge (kfold_<type>_average.onnx) and by ml_onnx for several trainings
+# (average_model_from_onnx.onnx; the file names keep "average" also for the
+# median).
+merge: mean
 # Directory of the k-fold cache. If set, the events are loaded, shuffled and
 # assigned to the folds only once (ml_train --kfold-prepare, done
 # automatically when training all the folds with ml_train or
@@ -202,6 +215,13 @@ kfold_prepare: False
 # while the class balancing still makes the total sum of weights of signal
 # and background equal.
 normalize_weights_per_dataset: False
+
+# If True (default), the negative event weights are set to 0 when the events
+# are loaded, before the normalisations above and the class balancing, so that
+# these use the same weights as the loss (which ignores negative weights). With
+# False the negative weights are kept: the normalisations use the signed sums,
+# while the loss still clamps them to 0.
+clip_negative_weights: True
 
 # Class balancing via resampling. Only one of them can be True. When any of
 # them is used, the class weights above are set to 1. The number of events,

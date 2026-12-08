@@ -16,9 +16,9 @@ fold k. This script:
     that evaluates every event with the model of the fold event % k_folds;
     with the ratio (reweighting) or the multiclass morphing weight, also the
     per-event median over the folds of the weight; the multiclass morphing
-    gives two weights, the training weight (the ttbar-subtracted numerator is
-    clipped to be >= 0) and the template weight (not clipped), in separate
-    models
+    gives two weights, the default weight (the ttbar-subtracted numerator
+    keeps its sign, so it can be negative) and the clipped weight (the
+    numerator is clipped to be >= 0), in separate models
 With --onnx-only only the combined ONNX models are built (no events loaded).
 """
 
@@ -38,8 +38,12 @@ from omegaconf import OmegaConf
 
 from ml_pytorch.utils.lumitext import get_lumitext
 from ml_pytorch.utils.onnx_tools import (
+    MERGE_METHODS,
     build_kfold_models,
     build_multiclass_morphing_models,
+    combine_numpy,
+    multiclass_weight_numpy,
+    ratio_of_outputs_numpy,
     save_onnx_model,
 )
 
@@ -50,15 +54,15 @@ logger = logging.getLogger(__name__)
 #   morphing_ratio            : ratio of the outputs p / (1 - p) (1 node) or
 #                               p1 / p0 (2 nodes), for the binary reweighting
 #   morphing_ttbar_subtracted : 4-node multiclass morphing weight with the
-#                               ttbar subtraction (alpha): the training weight,
-#                               with the numerator relu(r0 - alpha r2) clipped
-#                               to be >= 0
-#   morphing_ttbar_subtracted_template : the same weight with the numerator
-#                               r0 - alpha r2 not clipped (it can be negative),
-#                               for the templates
+#                               ttbar subtraction (alpha), with the numerator
+#                               r0 - alpha r2 not clipped (it can be negative)
+#   morphing_ttbar_subtracted_clipped : the same weight with the numerator
+#                               relu(r0 - alpha r2) clipped to be >= 0 (the
+#                               default weight before)
 # and combination of the folds:
-#   average   : average over the folds (input args_0); for the ratio and the
-#               morphing, the weight of every fold is computed first
+#   average   : mean or median (merge) over the folds (input args_0); for the
+#               ratio and the morphing, the weight of every fold is computed
+#               first
 #   median    : per-event median over the folds of the weight of every fold
 #               (only for the morphing_ratio and morphing_ttbar_subtracted
 #               types)
@@ -69,7 +73,7 @@ KFOLD_ONNX_TYPES = {
     "": "classifier",
     "_ratio": "morphing_ratio",
     "_morphing": "morphing_ttbar_subtracted",
-    "_morphing_template": "morphing_ttbar_subtracted_template",
+    "_morphing_clipped": "morphing_ttbar_subtracted_clipped",
 }
 KFOLD_ONNX_NAMES = {
     f"{combination}{suffix}": f"kfold_{kind}_{name}.onnx"
@@ -351,30 +355,22 @@ def run_onnx_all(model_file, inputs):
 
 
 def ratio_of_outputs(out):
-    if out.shape[1] == 1:
-        return (out / (1 - out)).flatten()
-    return out[:, 1] / out[:, 0]
+    return ratio_of_outputs_numpy(out).flatten()
 
 
-def morphing_weights(fold_out, event, k_folds, alpha, alpha_den):
+def morphing_weights(fold_out, event, k_folds, alpha, alpha_den, merge="mean"):
     """Morphing weights of the 4-node fold outputs computed with numpy, as
-    build_multiclass_morphing_models does in ONNX: the training weight (the
-    numerator is clipped to be >= 0) and, with the suffix _template, the
-    template weight (the numerator is not clipped)."""
-    from ml_pytorch.utils.onnx_tools import RATIO_DEN_EPS
-
-    nums = [o[:, 0] - alpha * o[:, 2] for o in fold_out]
-    dens = [o[:, 1] - alpha_den * o[:, 3] for o in fold_out]
+    build_multiclass_morphing_models does in ONNX: the default weight (the
+    numerator keeps its sign) and, with the suffix _clipped, the clipped
+    weight (the numerator is clipped to be >= 0). The weight of every fold
+    first, then their mean or median."""
     weights = {}
-    for suffix, clip in [("", True), ("_template", False)]:
+    for suffix, clip in [("", False), ("_clipped", True)]:
         fold_w = [
-            (np.maximum(n, 0) if alpha and clip else n)
-            / ((np.maximum(d, 0) if alpha_den else d) + RATIO_DEN_EPS)
-            for n, d in zip(nums, dens)
+            multiclass_weight_numpy(o, alpha, alpha_den, clip=clip) for o in fold_out
         ]
         weights |= {
-            # the weight of every fold first, then the mean / median over the folds
-            f"average_morphing{suffix}": np.mean(fold_w, axis=0),
+            f"average_morphing{suffix}": combine_numpy(fold_w, merge),
             f"median_morphing{suffix}": np.median(fold_w, axis=0),
             f"all_folds_morphing{suffix}": fold_w,
             f"event_morphing{suffix}": np.choose(event % k_folds, fold_w),
@@ -382,7 +378,9 @@ def morphing_weights(fold_out, event, k_folds, alpha, alpha_den):
     return weights
 
 
-def check_kfold_models(fold_files, kfold_files, n_features, k_folds, morphing=None):
+def check_kfold_models(
+    fold_files, kfold_files, n_features, k_folds, morphing=None, merge="mean"
+):
     """Compare the combined models with the per-fold models on random inputs."""
     rng = np.random.default_rng(0)
     x = rng.normal(size=(100, n_features)).astype(np.float32)
@@ -393,15 +391,17 @@ def check_kfold_models(fold_files, kfold_files, n_features, k_folds, morphing=No
     selected = np.choose(event % k_folds, [o.T for o in fold_out]).T
 
     expected = {
-        "average": np.mean(fold_out, axis=0),
+        "average": combine_numpy(fold_out, merge),
         "all_folds": fold_out,
         "event": selected,
     }
     if morphing is not None:
-        expected.update(morphing_weights(fold_out, event, k_folds, *morphing))
+        expected.update(
+            morphing_weights(fold_out, event, k_folds, *morphing, merge=merge)
+        )
     if any(k in kfold_files for k in ["average_ratio", "median_ratio", "event_ratio"]):
         fold_ratios = [ratio_of_outputs(o) for o in fold_out]
-        expected["average_ratio"] = np.mean(fold_ratios, axis=0)
+        expected["average_ratio"] = combine_numpy(fold_ratios, merge)
         expected["median_ratio"] = np.median(fold_ratios, axis=0)
         expected["event_ratio"] = np.choose(event % k_folds, fold_ratios)
         expected["all_folds_ratio"] = fold_ratios
@@ -432,16 +432,24 @@ def check_kfold_models(fold_files, kfold_files, n_features, k_folds, morphing=No
 
 
 def merge_onnx(
-    fold_dirs, out_dir, ratio, event_split, kfold_onnx="average", alpha=None, alpha_den=0.0
+    fold_dirs,
+    out_dir,
+    ratio,
+    event_split,
+    kfold_onnx="average",
+    alpha=None,
+    alpha_den=0.0,
+    merge="mean",
 ):
     """Copy the best model of each fold and build the combined models.
     Returns their files and the key of the one chosen with kfold_onnx (the
     model to use, recorded in the summary). With ``alpha`` (4-node multiclass
     morphing models) it is the morphing weight with the ttbar subtraction (see
-    build_multiclass_morphing_models). With kfold_onnx median it is the median
-    over the folds of the weight. The models of the template weight (key
-    suffix _template) are built too, but the returned key is the one of the
-    training weight."""
+    build_multiclass_morphing_models). ``merge`` (mean or median) is how the
+    folds are combined in the average models; with kfold_onnx median it is
+    the median over the folds of the weight. The models of the clipped weight
+    (key suffix _clipped) are built too, but the returned key is the one of
+    the default weight (not clipped)."""
     folds_dir = f"{out_dir}/folds"
     os.makedirs(folds_dir, exist_ok=True)
     fold_files = []
@@ -472,14 +480,20 @@ def merge_onnx(
     # fail before building the models if the chosen final model does not exist
     final_key = final_onnx_key(kfold_onnx, ratio, morphing)
 
+    logger.info(f"Combining the folds with their {merge}")
     combined = build_kfold_models(
-        onnx_models, n_features, ratio=ratio, event_split=event_split
+        onnx_models, n_features, ratio=ratio, event_split=event_split, merge=merge
     )
     if morphing:
         logger.info(f"Multiclass morphing with alpha {alpha}, alpha_den {alpha_den}")
         combined.update(
             build_multiclass_morphing_models(
-                onnx_models, n_features, alpha, alpha_den, event_split=event_split
+                onnx_models,
+                n_features,
+                alpha,
+                alpha_den,
+                event_split=event_split,
+                merge=merge,
             )
         )
     kfold_files = {}
@@ -492,6 +506,7 @@ def merge_onnx(
         n_features,
         len(fold_dirs),
         morphing=(alpha, alpha_den) if morphing else None,
+        merge=merge,
     )
 
     logger.info(
@@ -512,9 +527,23 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_on
     event_split = cfg.kfold_split == "event"
     if cfg.kfold_onnx == "event" and not event_split:
         raise ValueError("kfold_onnx: event needs kfold_split: event")
+    merge = cfg.get("merge", "mean") or "mean"
+    if merge not in MERGE_METHODS:
+        raise ValueError(f"merge must be one of {MERGE_METHODS}, got {merge}")
     if cfg.onnx and cfg.kfold_onnx == "median":
         # before the (long) evaluation of the out-of-fold scores
         final_onnx_key("median", ratio, cfg.get("morphing_alpha", None) is not None)
+    if cfg.onnx and cfg.get("morphing_alpha", None) is not None:
+        from ml_pytorch.scripts.compute_alpha import check_alpha
+
+        # the ttbar ratios must be exactly those of the training data (checked
+        # before the long out-of-fold evaluation)
+        check_alpha(
+            cfg,
+            float(cfg.morphing_alpha),
+            float(cfg.get("morphing_alpha_den", 0.0) or 0.0),
+            log=logger.info,
+        )
 
     fold_dirs = get_fold_dirs(main_dir, k_folds)
     kfold_dir = f"{main_dir}/kfold"
@@ -566,9 +595,11 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_on
             cfg.kfold_onnx,
             alpha=alpha,
             alpha_den=cfg.get("morphing_alpha_den", 0.0) or 0.0,
+            merge=merge,
         )
         for key, f in kfold_files.items():
             logger.info(f"K-fold ONNX model ({key}): {f}")
+        summary["merge"] = merge
         if alpha is not None:
             summary["morphing_alpha"] = float(alpha)
             summary["morphing_alpha_den"] = float(cfg.get("morphing_alpha_den", 0.0) or 0.0)
@@ -580,18 +611,20 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False, onnx_on
                 ["args_0", "event"] if final_key.startswith("event") else ["args_0"]
             ),
         }
-        # the same combination of the folds for the template weight (without
-        # the clipping of the numerator), only for the morphing weights
-        template_key = f"{final_key}_template"
-        if template_key in kfold_files:
-            summary["final_onnx_template"] = {
+        # the same combination of the folds for the clipped weight (numerator
+        # clipped to be >= 0), only for the morphing weights
+        clipped_key = f"{final_key}_clipped"
+        # not left from a previous merge (of another type, or of before the
+        # default weight kept its sign)
+        summary.pop("final_onnx_template", None)
+        if clipped_key in kfold_files:
+            summary["final_onnx_clipped"] = {
                 **summary["final_onnx"],
-                "file": kfold_files[template_key],
-                "model": template_key,
+                "file": kfold_files[clipped_key],
+                "model": clipped_key,
             }
         else:
-            # not left from a previous merge of another type
-            summary.pop("final_onnx_template", None)
+            summary.pop("final_onnx_clipped", None)
 
     OmegaConf.save(OmegaConf.create(summary), summary_file)
     logger.info(f"K-fold summary saved in {summary_file}:\n{OmegaConf.to_yaml(summary)}")
@@ -644,6 +677,12 @@ def main():
         default=None,
         type=float,
         help="Multiclass morphing: alpha of the denominator region (default 0.0: no ttbar subtraction in the denominator)",
+    )
+    parser.add_argument(
+        "--merge",
+        default=None,
+        choices=list(MERGE_METHODS),
+        help="How the folds are combined in the average models (overrides the merge of the config): mean or median",
     )
     parser.add_argument(
         "--kfold-cache",
@@ -701,6 +740,8 @@ def main():
         cfg.morphing_alpha = args.alpha
     if args.alpha_den is not None:
         cfg.morphing_alpha_den = args.alpha_den
+    if args.merge is not None:
+        cfg.merge = args.merge
     if args.onnx_only:
         cfg.onnx = True
     merge_kfold(
