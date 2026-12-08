@@ -1,0 +1,28 @@
+# GATO categories from the single score of a binary signal-vs-background classifier, each category one bin (for
+# example to replace hand-made bins of a score fit). Replace the paths and column names. See docs/gato.md.
+#
+#   ml_gato train -c configs/gato/example_binary_counting.yml -o /path/to/output
+
+processes:
+  signal:
+    role: signal
+    files: [/path/to/signal.parquet]
+  background:
+    role: background
+    files: [/path/to/background.parquet]
+
+weight: weight                      # expected yields; see sum_genweights in docs/gato.md
+
+features:
+  type: discriminant
+  signal: [dnn_score]               # one score: the only feature is log10(score / (1 - score))
+  u_min: -2                         # range of the log-odds that is resolved; values outside are clipped
+  u_max: 3
+
+split: {column: events_event, folds: 2}
+
+rule: {min_yield: 1.0, max_rel_unc: 0.30}
+
+training:
+  categories: [5, 8]
+  seeds: [0, 1, 2, 3, 4]

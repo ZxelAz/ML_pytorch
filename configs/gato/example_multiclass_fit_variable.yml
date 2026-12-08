@@ -1,0 +1,59 @@
+# GATO categories for a fit of a variable (here a mass) inside every category, from the scores of a multiclass
+# classifier with two signal and two background classes. Replace the paths and column names. See docs/gato.md.
+#
+#   ml_gato train -c configs/gato/example_multiclass_fit_variable.yml -o /path/to/output
+
+processes:
+  ggF:
+    role: signal
+    files: [/path/to/parquet/GluGluHH/signal_region]      # directory, file or glob; parquet or npz
+    sum_genweights: [/path/to/output_signal.coffea]       # divides the weight of every dataset named in the file path
+  VBF:
+    role: signal
+    files: [/path/to/parquet/VBFHH/signal_region]
+    sum_genweights: [/path/to/output_signal.coffea]
+  ttbar:
+    role: background
+    files: [/path/to/parquet/TTto*/signal_region]
+    sum_genweights: [/path/to/output_ttbar.coffea]
+  qcd:                                                    # data-driven template: never the signal-region data
+    role: background
+    files: [/path/to/parquet/DATA*/control_region]
+    weight: [weight, morphing_weight]                     # product of columns
+    scale: 1.0                                            # e.g. the normalisation of the template
+
+weight: weight                                            # weight column(s) of the other processes
+
+selection:                                                # applied to every process, joined by "and"
+  - [dnn_ggF_vs_bkg, ">", 0.5]
+
+features:
+  type: discriminant                                      # log-odds signal / background and the signal fraction
+  signal: [dnn_score_ggF, dnn_score_VBF]                  # out-of-fold scores
+  # background: [dnn_score_qcd, dnn_score_ttbar]          # default: 1 - sum(signal)
+  u_max: 4
+
+fit_variable:                                             # remove this section for one bin per category
+  column: mass
+  reference_edges: [0, 95, 145, 240]                      # bins used while training
+  fine_step: 5                                            # candidate edges of the finer binning
+  outside: clip                                           # events outside the range: clip into the end bins, or drop
+
+split:
+  column: events_event
+  folds: 2
+  divisor: 1                                              # fold = (event // divisor) % folds
+
+figure_of_merit:
+  targets: [ggF, VBF]                                     # or e.g. {HH: [ggF, VBF], ggF: [ggF], VBF: [VBF]}
+  floating: false                                         # true: the other signal strength is free
+
+rule:                                                     # required of every bin of every category
+  min_yield: 1.0                                          # background yield
+  max_rel_unc: 0.30                                       # relative statistical uncertainty of the background
+  min_bins: 3
+  check_on: all                                           # all events, or "train" (training folds only)
+
+training:
+  categories: [3, 4]
+  seeds: [0, 1, 2, 3, 4]

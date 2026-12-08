@@ -947,10 +947,13 @@ def _find_class_files(cfg, class_def):
                     if entry.name in class_def["datasets"]:
                         for region in class_def["regions"]:
                             region_path = entry.path + "/" + region
-                            # with variations saved, read only the nominal one
+                            # with variations saved, read only the nominal one:
+                            # a folder of chunks, or one merged file nominal.parquet
                             if not cfg.novars:
                                 region_path += "/nominal"
-                                if not os.path.isdir(region_path):
+                                if os.path.isfile(region_path + ".parquet") and not os.path.isdir(region_path):
+                                    region_path += ".parquet"
+                                if not os.path.exists(region_path):
                                     raise FileNotFoundError(
                                         f"Nominal variation not found: {region_path}. "
                                         "Set novars: True if the parquet files are "

@@ -45,6 +45,9 @@ Repository = "https://github.com/matteomalucchi/ML_pytorch"
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.package-data]
+"ml_pytorch.gato" = ["LICENSE.gato-hep"]
+
 [project.scripts]
 ml_train = "ml_pytorch.scripts.train:main"
 ml_sb= "ml_pytorch.scripts.sig_bkg_eval:main"
@@ -53,3 +56,4 @@ ml_input_vars= "ml_pytorch.scripts.plot_input_variables:main"
 ml_onnx= "ml_pytorch.scripts.convert_to_onnx:main"
 ml_kfold_merge= "ml_pytorch.scripts.kfold_merge:main"
 ml_alpha= "ml_pytorch.scripts.compute_alpha:main"
+ml_gato= "ml_pytorch.gato.cli:main"

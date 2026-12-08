@@ -70,6 +70,7 @@ ml_pytorch/
 │   ├── DNN_softmax_reweight_model.py      # binary, 2-node softmax + CrossEntropy
 │   ├── DNN_sigmoid_reweight_model.py      # binary, sigmoid w/ batchnorm + dropout
 │   └── DNN_multiclass_model.py            # multi-class, num_classes-node softmax
+├── gato/                    # GATO categorisation of classifier outputs (docs/gato.md)
 ├── scripts/                 # console entry points (train, sig_bkg_eval, plot_history, ...)
 └── utils/                   # dataset loader, training loop, learning-rate schedules
 configs/                     # YAML configuration files grouped by use case
@@ -828,6 +829,17 @@ When `ml_sb` (the `sig_bkg_eval` script) detects more than one score column in `
 The binary path (single score column) is unchanged and still produces `sig_bkg_distributions_kl_*` and `roc_curve_kl_*`.
 
 All the overtraining plots (`sig_bkg_distributions_kl_*`, `score_distribution_class_<i>`, `sig_over_bkg_*`) include a ratio panel with the test / training ratio of each class separately (via the HEPPlotter `ratio_reference` style key), with the training uncertainty drawn as a band around 1.
+
+## GATO categorisation
+
+`ml_gato` learns signal categories from the outputs of a trained classifier by maximising the expected significance,
+for any set of signal and background processes. See [docs/gato.md](docs/gato.md) and the examples in
+[configs/gato/](configs/gato/).
+
+```bash
+ml_gato train -c configs/gato/example_multiclass_fit_variable.yml -o /path/to/output
+ml_gato apply -m /path/to/output/model_n3.json -i events.parquet -o categories.parquet
+```
 
 ## COMET integration
 
