@@ -1008,17 +1008,17 @@ def _find_class_files(cfg, class_def):
                     parquet_dirs_path = parquet_dir
                     logger.info(
                         f"Reading the parquet files from parquet_dir {parquet_dirs_path} "
-                        f"(instead of the save_chunk directory in {direct}/config.json)"
+                        f"(instead of the dump_columns_as_arrays_per_chunk directory in {direct}/config.json)"
                     )
                 else:
                     with open(f"{direct}/config.json", "r") as f:
                         config = json.load(f)
                     parquet_dirs_path = root_to_local(
-                        config["workflow"]["workflow_options"]["save_chunk"]
+                        config["workflow"]["workflow_options"]["dump_columns_as_arrays_per_chunk"]
                     )
                     logger.info(
                         f"Reading the parquet files from {parquet_dirs_path} "
-                        f"(save_chunk directory in {direct}/config.json)"
+                        f"(dump_columns_as_arrays_per_chunk directory in {direct}/config.json)"
                     )
                 if not os.path.isdir(parquet_dirs_path):
                     raise FileNotFoundError(
