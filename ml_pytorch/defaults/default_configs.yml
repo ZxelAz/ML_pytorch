@@ -51,6 +51,8 @@ background_dataset: [GluGlutoHHto4B_kl-1p00_kt-1p00_c2-0p00__2022_postEE]
 # and optionally weight_column: <column>, the column with the event weights of
 # the class (default: weight), e.g. the background morphing weights of the
 # data. Only the files of that class need to have the column.
+# Optionally also mask_large_weights: <value>, which overrides the global
+# mask_large_weights for the class (null disables it for the class).
 # The classes are ordered by lbl. With more than two classes a model whose
 # get_model accepts num_classes is needed (e.g. DNN_multiclass_model).
 # See configs/hh4b_sig_bkg_classifier/example_DNN_config_multiclass.yml.
@@ -258,6 +260,17 @@ normalize_weights_per_dataset: False
 # The ROC and calibration curves and the significance always use the signed
 # weights.
 negative_weights: clamp
+
+# Remove the events with an event weight above this value (and with a non
+# finite weight), as the --mask-large-weights option of
+# AnalysisConfigs/scripts/plot_morphing_closure.py. The threshold is applied to
+# the value of the weight column of the class (e.g. the morphing weights of the
+# data), before the division by the sum of genweights and any normalization,
+# which then use only the kept events. null = no masking.
+# A class of the multi-class layout can set its own mask_large_weights (see
+# classes), which overrides this one (null there disables it for that class),
+# e.g. to mask only the morphing weights of the data and not the MC weights.
+mask_large_weights: null
 
 # Class balancing via resampling. Only one of them can be True. When any of
 # them is used, the class weights above are set to 1. The number of events,

@@ -70,6 +70,7 @@ classes:
       ]
     # background morphing weight, saved only in the data files
     weight_column: events_logmedian_morphing_weight
+    mask_large_weights: 50
     lbl: 2
 
 # Every MC dataset has the same total weight within its class, otherwise the

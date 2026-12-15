@@ -47,6 +47,7 @@ classes:
 
 - Every class needs `sample`, `region`, `dataset` and an integer `lbl`. The classes are ordered by `lbl`, and that order is the output node order.
 - `weight_column` (optional) is the column with the event weights of the class (default `weight`), e.g. `weight_column: events_morphing_weight` for the data. Only the files of that class need to have the column. With `normalize_weights_per_dataset: True` the datasets of such a class keep their relative weights.
+- `mask_large_weights` (optional) overrides the global `mask_large_weights` for the class (`null` disables it), e.g. `mask_large_weights: 100` only in the data class to mask the large morphing weights but not the MC weights.
 - The number of classes is taken from the block, so adding a class only needs a config change.
 - The class-balancing options `undersample`, `oversample_split` and `split_oversample` only work with two classes.
 - The model must be a multi-class one (e.g. `DNN_multiclass_model`). `ml_train` gives an error if you use a binary model with more than two classes.
@@ -85,6 +86,7 @@ Other useful keys:
 | --- | --- |
 | `oversample_split`, `split_oversample`, `undersample` | class balancing (binary only) |
 | `negative_weights` | negative event weights in the training and validation: `clamp` (default) sets them to 0, `abs` uses their absolute value (also in the overtraining check), `keep` uses them with their sign. The class weights and the normalization per dataset are computed from the weights treated in the same way, so the classes are balanced in the loss in all three cases. The ROC and calibration curves and the significance always use the signed weights |
+| `mask_large_weights` | remove the events with a weight above this value (or not finite). Applied to the value of the weight column of the class, before the division by the sum of genweights and all the normalizations (which use only the kept events). Default `null` (no masking); a class can override it (see [Multi-class](#multi-class)). The number of removed events and their sum of weights are logged for each dataset |
 | `eval`, `roc`, `histos`, `history`, `onnx` | switch on/off the outputs produced after the training |
 | `gpus` | comma-separated GPU indices; unset to run on CPU |
 | `seed` | seed for all the randomness (shuffling, splits, weight initialisation). Resumed trainings continue exactly as if they had not stopped |

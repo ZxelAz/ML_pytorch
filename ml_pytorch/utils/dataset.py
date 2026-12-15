@@ -35,9 +35,13 @@ def parse_classes(cfg):
 
     Returns a list of dicts ordered by ``class_idx`` (0..C-1). Each dict has:
       ``name``, ``samples``, ``datasets``, ``regions``, ``lbl`` (user label),
-      ``class_idx`` (contiguous internal index used for training targets) and
-      ``weight_column`` (column with the event weights, default ``weight``).
+      ``class_idx`` (contiguous internal index used for training targets),
+      ``weight_column`` (column with the event weights, default ``weight``)
+      and ``mask_large_weights`` (events with a weight above this value are
+      removed; the class value overrides the global ``mask_large_weights``,
+      None = no masking).
     """
+    global_mask = cfg.get("mask_large_weights", None)
     classes = []
     if "classes" in cfg and cfg.classes is not None:
         items = list(cfg.classes.items())
@@ -54,6 +58,12 @@ def parse_classes(cfg):
                     "lbl": int(c.lbl),
                     "class_idx": idx,
                     "weight_column": c.get("weight_column", None) or "weight",
+                    # a class can set its own threshold (or null to disable it)
+                    "mask_large_weights": (
+                        c.mask_large_weights
+                        if "mask_large_weights" in c
+                        else global_mask
+                    ),
                 }
             )
     else:
@@ -68,6 +78,7 @@ def parse_classes(cfg):
                 "lbl": 0,
                 "class_idx": 0,
                 "weight_column": "weight",
+                "mask_large_weights": global_mask,
             }
         )
         classes.append(
@@ -79,6 +90,7 @@ def parse_classes(cfg):
                 "lbl": 1,
                 "class_idx": 1,
                 "weight_column": "weight",
+                "mask_large_weights": global_mask,
             }
         )
     return classes
@@ -101,6 +113,30 @@ def treat_negative_weights(weights, mode):
     if mode == "clamp":
         return weights.clip(min=0)
     return weights
+
+
+def large_weights_mask(raw_weights, threshold, name):
+    """Boolean mask of the events kept by the mask_large_weights option: the
+    events with a non finite weight or a weight above ``threshold`` (in the
+    units of the weight column, before any normalization) are removed, as in
+    the --mask-large-weights option of plot_morphing_closure.py. All the
+    events are kept if ``threshold`` is None."""
+    raw_weights = np.asarray(raw_weights, dtype=np.float64)
+    if threshold is None:
+        return np.ones(len(raw_weights), dtype=bool)
+    keep = np.isfinite(raw_weights) & (raw_weights <= float(threshold))
+    n_removed = int((~keep).sum())
+    finite = np.isfinite(raw_weights)
+    sumw = raw_weights[finite].sum()
+    sumw_removed = raw_weights[finite & ~keep].sum()
+    logger.info(
+        f"mask_large_weights {threshold}: removed {n_removed} of {len(keep)} "
+        f"events of {name} ({n_removed / max(len(keep), 1):.4%}), "
+        f"{int((~finite).sum())} with a non finite weight, sum of weights removed "
+        f"{sumw_removed:.6g} of {sumw:.6g}"
+        + (f", max weight {raw_weights[finite].max():.6g}" if finite.any() else "")
+    )
+    return keep
 
 
 NEGATIVE_WEIGHTS_DESCRIPTION = {
@@ -399,6 +435,7 @@ def get_variables(
     k_folds=0,
     weight_column="weight",
     negative_weights="keep",
+    mask_large_weights=None,
 ):
     """Load the input features and weights for a single class.
 
@@ -409,6 +446,10 @@ def get_variables(
     this class need to have it. The normalization per dataset uses the sum of
     the weights treated as in the loss (``negative_weights``: clamp, abs or
     keep); the weights keep their sign.
+
+    If ``mask_large_weights`` is given, the events with a weight (value of
+    ``weight_column``, before any normalization) above it or not finite are
+    removed before the normalizations.
 
     If ``event_column`` is given, the k-fold index ``event % k_folds`` of each
     event is computed from that column, otherwise it is set to -1.
@@ -583,6 +624,18 @@ def get_variables(
                 ]
             )
 
+            # remove the events with a weight above mask_large_weights (before
+            # the normalizations, which then use only the kept events)
+            if mask_large_weights is not None:
+                variables_array = variables_array[
+                    :,
+                    large_weights_mask(
+                        ak.to_numpy(jagged_variables_array[weight_column]),
+                        mask_large_weights,
+                        file_name,
+                    ),
+                ]
+
             logger.info(f"variables_array complete shape {variables_array.shape}")
             variables_array_list.append(variables_array)
             dataset_names.append(matching_dataset)
@@ -630,6 +683,8 @@ def get_variables(
     elif data_format == "coffea":
         vars_array = []
         weights = []
+        # events kept by mask_large_weights in each entry of weights
+        entry_masks = []
         dataset_names = []
         kl_values = []
         dataset_idx_values = []
@@ -762,6 +817,19 @@ def get_variables(
                                                 f"sum_genweights: {file['sum_genweights'][dataset]}"
                                             )
                                     dataset_names.append(dataset)
+                                    # events kept by mask_large_weights (raw weights)
+                                    region_columns = file["columns"][sample][dataset][
+                                        region_file
+                                    ]
+                                    if not novars:
+                                        region_columns = region_columns["nominal"]
+                                    entry_masks.append(
+                                        large_weights_mask(
+                                            region_columns[weight_column].value,
+                                            mask_large_weights,
+                                            f"{dataset} {region_file}",
+                                        )
+                                    )
                                     # index of the dataset in the class dataset list, to
                                     # split the evaluation per dataset
                                     dataset_idx_values.append(
@@ -796,6 +864,14 @@ def get_variables(
         for key in keys:
             concat[key] = np.concatenate([var[key].value for var in vars_array], axis=0)
         vars_array = concat
+
+        # remove the events with a weight above mask_large_weights before the
+        # normalizations (the inputs and the k-fold index are masked below)
+        event_mask = np.concatenate(entry_masks, axis=0)
+        weights = [w[m] for w, m in zip(weights, entry_masks)]
+        kl_values = [k[m] for k, m in zip(kl_values, entry_masks)]
+        dataset_idx_values = [d[m] for d, m in zip(dataset_idx_values, entry_masks)]
+
         if normalize_per_dataset:
             log_sumw_per_dataset(
                 weights,
@@ -826,8 +902,8 @@ def get_variables(
         dataset_idx_values = np.concatenate(dataset_idx_values, axis=0)
 
         fold_id_values = get_fold_id(
-            vars_array, event_column, k_folds, len(weights)
-        )
+            vars_array, event_column, k_folds, len(event_mask)
+        )[event_mask]
 
         for k in input_variables:
             logger.info(k)
@@ -929,7 +1005,7 @@ def get_variables(
 
         variables_array = np.concatenate(
             [variables_dict[input] for input in input_variables], axis=1
-        )
+        )[event_mask]
         variables_array = np.swapaxes(variables_array, 0, 1)
 
         logger.info(f"variables_array {variables_array.shape}")
@@ -1123,6 +1199,7 @@ def load_data(cfg, seed):
             k_folds,
             c["weight_column"],
             negative_weights_mode(cfg),
+            c["mask_large_weights"],
         )
         if X_per_class and X_class[0].shape[0] != X_per_class[0][0].shape[0]:
             raise ValueError(
@@ -1792,6 +1869,7 @@ KFOLD_CACHE_KEYS = [
     "val_fraction",
     "test_fraction",
     "normalize_weights_per_dataset",
+    "mask_large_weights",
     "oversample_split",
     "split_oversample",
     "undersample",
