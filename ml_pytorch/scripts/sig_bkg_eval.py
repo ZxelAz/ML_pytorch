@@ -100,6 +100,21 @@ def handle_arrays(score_lbl_tensor, column=0, sig_label=1, bkg_label=0):
     return sig_value, bkg_value
 
 
+def _log_ylim_top(series_dict, bottom=1e-4, factor=1.6):
+    """Top y-limit for a log-scale plot of the (normalized) histograms in
+    ``series_dict``, leaving room above the maximum for legend/annotations.
+    The range ``[bottom, max]`` is stretched by ``factor`` in log space, i.e.
+    ``top = bottom * (max / bottom) ** factor``. Needed because HEPPlotter's
+    ``ylim_top_factor`` uses ``ymax ** factor`` in log mode, which shrinks the
+    axis (cutting the histograms) when ``ymax < 1``."""
+    ymax = max(
+        (np.max(s["data"].values()) for s in series_dict.values()), default=1.0
+    )
+    if not np.isfinite(ymax) or ymax <= bottom:
+        return None
+    return bottom * (ymax / bottom) ** factor
+
+
 def _class_label(class_info, class_idx, fallback=None):
     """Lookup a human-readable name for ``class_idx`` from the class metadata
     saved at training time. Falls back to a generic name when missing."""
@@ -1279,7 +1294,8 @@ def plot_multiclass_distributions(
                     y_log=log,
                     ylim_bottom_value=1e-4 if log else 0.0,
                     # leave room for the legend and the annotations
-                    ylim_top_factor=3 if log else 2.2,
+                    ylim_top_factor=2.2,
+                    ylim_top_value=_log_ylim_top(series_dict) if log else None,
                 )
             )
             for i, annotation in enumerate(annotations):
@@ -1712,7 +1728,8 @@ def plot_multiclass_sig_over_bkg(
                     y_log=log,
                     ylim_bottom_value=1e-4 if log else 0.0,
                     # leave room for the legend and the annotations
-                    ylim_top_factor=3 if log else 2.2,
+                    ylim_top_factor=2.2,
+                    ylim_top_value=_log_ylim_top(series_dict) if log else None,
                 )
             )
             for i, annotation in enumerate(annotations):
